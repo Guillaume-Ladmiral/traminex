@@ -2,7 +2,7 @@
 """
 Verification script for key audit improvements.
 
-This script is intentionally aligned with the current public APIs in version 0.2.3.
+This script is intentionally aligned with the current public APIs in version 0.3.0.
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ try:
         doc = fn.__doc__ or ""
         if len(doc) < 80:
             _fail(f"Docstring too short: {name}")
-        _ok(f"Docstring present: {name}")
+        _ok(f"Docstring of at least 80 characters: {name}")
 except Exception as exc:  # noqa: BLE001
     _fail(f"Docstring checks failed: {exc}")
 print()
@@ -119,10 +119,11 @@ try:
     x = seqdef(np.array([["A", "A", "B", "C"], ["A", "B", "B", "C"], ["B", "B", "C", "C"]]))
 
     _ = seqdist(x, method="LCS", norm="length")
-    assert seqLLCS(x.data[0], x.data[1]) >= 0
-    assert seqLLCP(x.data[0], x.data[1]) >= 0
+    # AABC and ABBC: longest common subsequence ABC (3), common prefix A (1).
+    assert seqLLCS(x.data[0], x.data[1]) == 3
+    assert seqLLCP(x.data[0], x.data[1]) == 1
     _ = seqRLCP(x, norm="length")
-    _ok("pairwise LCS normalization and scalar LLCS/LLCP contracts verified")
+    _ok("LCS normalization runs; LLCS 3 and LLCP 1 for AABC and ABBC verified")
 
     try:
         seqdist(x, method="LCS", normalize=True)  # type: ignore[call-arg]

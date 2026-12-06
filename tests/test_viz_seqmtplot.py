@@ -51,3 +51,21 @@ def test_seqmtplot_ylim_is_zero_to_length():
     x = fixture_a()
     fig, ax = seqmtplot(x)
     assert ax.get_ylim() == (0.0, float(x.data.shape[1]))
+
+
+def test_seqmtplot_uses_fitted_total_for_extreme_weighted_intervals():
+    from matplotlib import pyplot as plt
+    from matplotlib.container import ErrorbarContainer
+
+    from traminex import seqdef
+
+    x = seqdef(np.array([["A", "A", "B"], ["B", "A", "B"]]), weights=[1e308, 1e308])
+    with np.errstate(over="raise"):
+        fig, ax = seqmtplot(x, errbar=True)
+    try:
+        np.testing.assert_array_equal([bar.get_height() for bar in ax.patches], [1.5, 1.5])
+        errors = next(c for c in ax.containers if isinstance(c, ErrorbarContainer))
+        for segment in errors.lines[2][0].get_segments():
+            np.testing.assert_array_equal(segment[:, 1], [1.5, 1.5])
+    finally:
+        plt.close(fig)

@@ -138,6 +138,72 @@ static const int32_t* dense_lcs_codes(
     return remapped.data();
 }
 
+static int validate_split(py::ssize_t left_count, py::ssize_t count) {
+    if (left_count < 0 || left_count > count) {
+        throw py::value_error("left_count must lie between zero and the number of rows");
+    }
+    return static_cast<int>(left_count);
+}
+
+static py::array_t<double> pb_between_lcs(const py::array& seq, py::ssize_t left_count) {
+    auto dense = narrow_state_codes(seq);
+    const auto s = dense.request();
+    const int left = validate_split(left_count, s.shape[0]);
+    const int right = static_cast<int>(s.shape[0]) - left;
+    auto out = py::array_t<double>({left, right});
+    const auto* codes = static_cast<const int32_t*>(s.ptr);
+    auto* result = static_cast<double*>(out.request().ptr);
+    {
+        py::gil_scoped_release release;
+        traminex_accel::between_lcs(codes, left, right, static_cast<int>(s.shape[1]), result);
+    }
+    return out;
+}
+
+static py::array_t<double> pb_between_om(const py::array& seq, py::ssize_t left_count,
+                                       double indel, double subm) {
+    auto dense = narrow_state_codes(seq);
+    validate_indel(indel);
+    validate_scalar_cost(subm);
+    const auto s = dense.request();
+    const int left = validate_split(left_count, s.shape[0]);
+    const int right = static_cast<int>(s.shape[0]) - left;
+    auto out = py::array_t<double>({left, right});
+    const auto* codes = static_cast<const int32_t*>(s.ptr);
+    auto* result = static_cast<double*>(out.request().ptr);
+    {
+        py::gil_scoped_release release;
+        traminex_accel::between_om(codes, left, right, static_cast<int>(s.shape[1]), indel, subm, result);
+    }
+    return out;
+}
+
+static py::array_t<double> pb_between_om_mat(
+    const py::array& seq, py::ssize_t left_count, double indel,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& subm
+) {
+    auto dense = narrow_state_codes(seq);
+    validate_indel(indel);
+    const auto s = dense.request();
+    const auto m = subm.request();
+    const int left = validate_split(left_count, s.shape[0]);
+    const int right = static_cast<int>(s.shape[0]) - left;
+    if (m.ndim != 2 || m.shape[0] != m.shape[1]) throw py::value_error("subm must be square [K,K]");
+    if (m.shape[0] > std::numeric_limits<int>::max()) throw py::value_error("too many states");
+    const int states = static_cast<int>(m.shape[0]);
+    validate_state_codes(s, states, "OM");
+    validate_read_costs(s, m, states);
+    auto out = py::array_t<double>({left, right});
+    const auto* codes = static_cast<const int32_t*>(s.ptr);
+    const auto* costs = static_cast<const double*>(m.ptr);
+    auto* result = static_cast<double*>(out.request().ptr);
+    {
+        py::gil_scoped_release release;
+        traminex_accel::between_om_mat(codes, left, right, static_cast<int>(s.shape[1]), indel, costs, states, result);
+    }
+    return out;
+}
+
 static py::array_t<double> pb_pairwise_ham_unit(const py::array& seq) {
     auto dense = narrow_state_codes(seq);
     auto buf = dense.request();
@@ -228,7 +294,8 @@ static py::array_t<double> pb_pairwise_dhd(
     if (f.ndim != 2) throw py::value_error("freq must be 2D [L,K]");
     int n = static_cast<int>(s.shape[0]);
     int L = static_cast<int>(s.shape[1]);
-    if (static_cast<int>(f.shape[0]) != L) throw py::value_error("freq must have shape [L,K]");
+    if (f.shape[0] != L) throw py::value_error("freq must have shape [L,K]");
+    if (f.shape[1] > std::numeric_limits<int>::max()) throw py::value_error("too many states");
     int K = static_cast<int>(f.shape[1]);
     validate_state_codes(s, K, "DHD");
     validate_read_frequencies(s, f, K);
@@ -253,6 +320,12 @@ PYBIND11_MODULE(_pb_kernels, m) {
           "OpenMP thread count the accel kernels will use (1 if built without OpenMP)");
     m.def("accel_openmp_enabled", &traminex_accel::openmp_enabled,
           "True if the compiled kernel was built with OpenMP");
+    m.def("between_lcs", &pb_between_lcs, py::arg("seq"), py::arg("left_count"),
+          "Raw rectangular LCS from the first left_count rows to the remaining rows");
+    m.def("between_om", &pb_between_om, py::arg("seq"), py::arg("left_count"),
+          py::arg("indel"), py::arg("subm"), "Raw rectangular scalar-cost OM");
+    m.def("between_om_mat", &pb_between_om_mat, py::arg("seq"), py::arg("left_count"),
+          py::arg("indel"), py::arg("subm"), "Raw rectangular matrix-cost OM (first set to second set)");
     m.def("pairwise_ham_unit", &pb_pairwise_ham_unit, py::arg("seq"),
           "Pairwise raw unit-cost Hamming (mismatch count; R-faithful HAM default, OpenMP)");
     m.def("pairwise_om", &pb_pairwise_om, py::arg("seq"), py::arg("indel")=1.0, py::arg("subm")=2.0,

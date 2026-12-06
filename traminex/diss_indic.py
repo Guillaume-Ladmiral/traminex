@@ -13,6 +13,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from .diss_mfa import _gower_matrix_weighted, _projection_dtype
+
 
 def _as_inputs(
     diss: np.ndarray,
@@ -50,15 +52,9 @@ def _gower_from_distances(
     squared: bool,
 ) -> np.ndarray:
     """Weighted Gower transform from the equations in TraMineR."""
-    transformed = distances**2 if squared else distances.copy()
-    total = float(weights.sum())
-    if not np.isfinite(total) or total <= 0:
+    if not np.any(weights > 0):
         raise ValueError("weights must have a positive sum")
-    shares = weights / total
-    n_cases = distances.shape[0]
-    left = np.eye(n_cases) - np.outer(np.ones(n_cases), shares)
-    right = np.eye(n_cases) - np.outer(shares, np.ones(n_cases))
-    return left @ (-0.5 * transformed) @ right
+    return _gower_matrix_weighted(distances, squared, weights)
 
 
 def _categorical_projection(groups: np.ndarray, weights: np.ndarray) -> np.ndarray:
@@ -75,7 +71,9 @@ def _categorical_projection(groups: np.ndarray, weights: np.ndarray) -> np.ndarr
         return np.zeros((groups.size, groups.size), dtype=float)
     design = np.equal.outer(codes, weighted_levels).astype(float)
     root_weights = np.sqrt(weights)
-    q_matrix, _ = np.linalg.qr(root_weights[:, None] * design, mode="reduced")
+    q_matrix, _ = np.linalg.qr(
+        np.asarray(root_weights[:, None] * design, dtype=float), mode="reduced"
+    )
     return np.outer(root_weights, root_weights) * (q_matrix @ q_matrix.T)
 
 
@@ -96,6 +94,12 @@ def dissindic(
     if np.any(complete):
         observed_matrix = matrix[np.ix_(complete, complete)]
         observed_weights = case_weights[complete]
+        observed_weights = observed_weights.astype(
+            _projection_dtype(
+                observed_matrix, observed_weights, squared=bool(squared) and not gower
+            ),
+            copy=False,
+        )
         gram = (
             observed_matrix.copy()
             if gower
@@ -110,8 +114,9 @@ def dissindic(
         with np.errstate(divide="ignore", invalid="ignore"):
             residual = np.diag((weight_matrix - projection) @ gram) / observed_weights
         null_residual = np.diag(gram)
-        marginality[complete] = residual
-        gain[complete] = null_residual - residual
+        with np.errstate(over="ignore"):
+            marginality[complete] = residual
+            gain[complete] = null_residual - residual
 
     return pd.DataFrame(
         {

@@ -1,11 +1,11 @@
 # traminex vs TraMineR/TraMineRextras API audit
 
-Generated on: 2026-11-08 11:29:30Z (UTC)
+Generated on: 2026-12-06 17:43:27Z (UTC)
 
 ## Versions
 - TraMineR: 2.2-14
 - TraMineRextras: 0.6.9
-- traminex: 0.2.3
+- traminex: 0.3.0
 
 ## Summary
 - TraMineR_exports: 125

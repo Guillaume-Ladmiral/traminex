@@ -615,7 +615,6 @@ def test_sps_input_accepts_an_unambiguous_tuple_of_spell_strings():
 @pytest.mark.parametrize(
     "data",
     [
-        [["(A,1)"], ["(B,1)"]],
         ["(A,1)", ["(B,1)"]],
         ["(A,1)", 2],
         [np.array(["(A,1)"]), "(B,1)"],
@@ -624,6 +623,15 @@ def test_sps_input_accepts_an_unambiguous_tuple_of_spell_strings():
 def test_sps_input_refuses_nested_or_mixed_python_sequences(data):
     with pytest.raises(ValueError, match="one-dimensional.*strings"):
         seqformat(data, from_="SPS", to="STS")
+
+
+def test_sps_input_reads_nested_lists_as_rows():
+    # Reviewer item G1-07: rows given as a list of lists read like the same rows as a 2-D array.
+    rows = [["(A,1)-(B,1)"], ["(B,2)"]]
+    expected = seqformat(np.array(rows, dtype=object), from_="SPS", to="STS")
+    actual = seqformat(rows, from_="SPS", to="STS")
+    assert _decoded_missing_mask(actual) == _decoded_missing_mask(expected)
+    assert _decoded_missing_mask(actual) == [["A", "B"], ["B", "B"]]
 
 
 def test_sps_input_does_not_reinterpret_a_bare_string_as_a_sequence_collection():
@@ -1650,3 +1658,55 @@ def test_spell_output_warns_when_pvar_has_no_dataframe_pdata():
         )
     assert expected in _warning_messages(caught)
     assert isinstance(actual, pd.DataFrame)
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")
+def test_state_column_selects_tse_case_ids_in_first_occurrence_order():
+    from traminex import seqdef
+
+    seq = seqdef([list("BAB"), list("ABA")])
+    events = pd.DataFrame([["A", "B"], ["A", "B"]], columns=["A", "B"], index=["A", "B"])
+    with pytest.warns(UserWarning, match="the 'nr' and 'void' code"):
+        result = seqformat(seq, from_="STS", to="TSE", id=1, tevent=events)
+    assert result.to_dict("list") == {
+        "id": ["B", "B", "B", "A", "A", "A"],
+        "time": [0, 1, 2, 0, 1, 2],
+        "event": ["B", "A", "B", "A", "B", "A"],
+    }
+
+
+@pytest.mark.parametrize("marker,code_field", [("*", "nr_code"), ("%", "void_code")])
+@pytest.mark.filterwarnings("error::FutureWarning")
+def test_selected_ids_which_decode_to_the_same_label_cannot_merge_cases(marker, code_field):
+    seq = STSList(np.array([[0, 1, 0], [2, 1, 0]]), [marker, "A"], **{code_field: 2})
+    events = pd.DataFrame([["s", "a"], ["s", "a"]], columns=[marker, "A"], index=[marker, "A"])
+    with pytest.warns(UserWarning, match="the 'nr' and 'void' code"):
+        with pytest.raises(ValueError, match="must contain 2 IDs"):
+            seqformat(seq, from_="STS", to="TSE", id=1, tevent=events)
+    with pytest.warns(UserWarning, match="the 'nr' and 'void' code"):
+        result = seqformat(seq, from_="STS", to="TSE", id=["p", "q"], tevent=events)
+    assert list(result.groupby("id", sort=False).groups) == ["p", "q"]
+
+
+@pytest.mark.parametrize("column", [False, True])
+@pytest.mark.parametrize(
+    "ids", [[1, "1"], [True, "TRUE"], [True, "True"], [0.1 + 0.2, 0.3], [None, "ok"]]
+)
+def test_tse_refuses_case_ids_which_merge_or_disappear_after_conversion(column, ids):
+    events = pd.DataFrame([["A", "B"], ["A", "B"]], index=list("AB"), columns=list("AB"))
+    data = pd.DataFrame({"who": pd.Series(ids, dtype=object), "t1": list("AB"), "t2": list("BA")})
+    options = {"id": "who", "var": ["t1", "t2"]} if column else {"id": ids}
+    source = data if column else data[["t1", "t2"]]
+    with pytest.raises(ValueError, match="duplicate|missing"):
+        seqformat(source, from_="STS", to="TSE", tevent=events, **options)
+
+
+@pytest.mark.parametrize("column", [False, True])
+def test_tse_keeps_distinct_typed_case_ids(column):
+    ids = [np.int64(17), "B"]
+    events = pd.DataFrame([["A", "B"], ["A", "B"]], index=list("AB"), columns=list("AB"))
+    data = pd.DataFrame({"who": pd.Series(ids, dtype=object), "t1": list("AB"), "t2": list("BA")})
+    options = {"id": "who", "var": ["t1", "t2"]} if column else {"id": ids}
+    source = data if column else data[["t1", "t2"]]
+    result = seqformat(source, from_="STS", to="TSE", tevent=events, **options)
+    assert result["id"].tolist() == [17, 17, "B", "B"]

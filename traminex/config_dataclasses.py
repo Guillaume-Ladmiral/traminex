@@ -67,6 +67,7 @@ class TRATEConfig:
 
     def as_dict(self) -> dict:
         """Convert to kwargs dictionary for trate_substitution_matrix."""
+        self.__post_init__()  # a field changed after construction is checked here too
         return {
             "smoothing": self.smoothing,
             "mode": self.mode,
@@ -139,6 +140,7 @@ class DHDConfig:
 
     def as_dict(self) -> dict:
         """Convert to kwargs dictionary for DHD distance computation."""
+        self.__post_init__()  # a field changed after construction is checked here too
         # The dispatcher selects the legacy metric whenever ``variant`` is
         # present, so it is emitted only when set.
         result: dict[str, object] = {"dhd_profile": self.profile}
@@ -220,6 +222,7 @@ class OMConfig:
 
     def as_dict(self) -> dict:
         """Convert to kwargs dictionary for OM distance computation."""
+        self.__post_init__()  # a field changed after construction is checked here too
         indel = self.indel
         if not isinstance(indel, str) and np.ndim(indel) == 1:
             indel = np.asarray(indel, dtype=float)
@@ -339,6 +342,7 @@ class LCSLCPConfig:
 
     def as_dict(self) -> dict:
         """Convert to kwargs dictionary for LCS/LCP distance computation."""
+        self.__post_init__()  # a field changed after construction is checked here too
         result = {}
         if self.norm is not None:
             result["norm"] = self.norm
@@ -374,13 +378,16 @@ class DURConfig:
 
     def as_dict(self) -> dict:
         """Convert to kwargs dictionary for DUR distance computation."""
+        self.__post_init__()  # a field changed after construction is checked here too
         return {"metric": self.metric}
 
     def __post_init__(self):
         """Validate configuration parameters."""
         valid_metrics = {"l1", "cos", "chi2"}
-        if self.metric not in valid_metrics:
+        # Case-insensitive, as seqdist(method="DUR") reads it (reviewer item G2-10).
+        if not isinstance(self.metric, str) or self.metric.lower() not in valid_metrics:
             raise ValueError(f"metric must be one of {valid_metrics}, got {self.metric!r}")
+        self.metric = self.metric.lower()
 
 
 # Convenience function to create default configs

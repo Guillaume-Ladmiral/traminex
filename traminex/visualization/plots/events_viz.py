@@ -19,7 +19,7 @@ from matplotlib.colors import is_color_like, to_rgba
 from ..._deprecated import _caller_stacklevel
 from ...events._mining import SubSeqElist, SubSeqElistChisq
 from ...events._object import Eseq, SeqElist
-from ...sequences import STSList
+from ...sequences import STSList, _weight_sum_dtype
 from ..utils import _close_new_figures_on_error
 
 
@@ -219,14 +219,15 @@ def _filtered_sequences(seqs, filt) -> np.ndarray:
     """
     keys = [_trajectory_key(sequence) for sequence in seqs]
     weights = np.array([getattr(sequence, "weight", 1.0) for sequence in seqs], dtype=float)
-    total = weights.sum() if weights.sum() else 1.0
+    weights = weights.astype(_weight_sum_dtype(weights, weights.size), copy=False)
+    total = weights.sum() or 1.0
     trajectories = sorted({key for key in keys if key}, key=_r_trajectory_text)
     shares = [
         sum(weight for key, weight in zip(keys, weights) if key == trajectory) / total
         for trajectory in trajectories
     ]
-    frequencies = np.array([*shares, 1.0 - sum(shares)], dtype=float)
-    values = np.asarray(filt.apply(frequencies), dtype=float)
+    frequencies = np.array([*shares, 1.0 - sum(shares)], dtype=weights.dtype)
+    values = np.asarray(filt.apply(frequencies))
     kept = {trajectory for trajectory, value in zip(trajectories, values) if value > 0}
     return np.array([key in kept for key in keys], dtype=bool)
 

@@ -43,27 +43,15 @@ CRAN does not provide a general Ubuntu binary on the package pages. The source
 archives are therefore the portable reference and are compiled locally. Do not
 introduce Windows binaries or Windows-specific oracle instructions.
 
-## What the isolated library does *not* pin
+## Exact fixture regeneration and runtime comparisons
 
-The isolated library above contains exactly the two retained archives. It does
-**not** pin the packages those two depend on that ship with the R installation
-itself. `TraMineRextras::seqsurv` calls `survival::survfit`, and `survival` is a
-*recommended* R package: with `R_LIBS` pointing at the isolated library it still
-resolves from the system library (verified — `/usr/lib/R/site-library/survival`).
-
-Consequently a third-party version must never be written into a fixture under
-`tests/r_goldens/` as data. Doing so makes that fixture reproducible only on a
-machine whose copy of the package matches exactly, which breaks the documented
-two-pass provenance proof for everyone else (cycle-4b finding F-002). Instead:
-
-- assert a **documented compatible range** inside the generator with
-  `stopifnot`, so a mismatch stops generation rather than silently changing a
-  recorded value; and
-- let `scripts/check_r_golden_provenance.py` record the resolved version in its
-  evidence JSON, where a change is informative but is not a fixture byte-diff.
-
-The maintained floors live in `UNPINNED_DEPENDENCY_FLOORS` in that script.
-Currently: `survival >= 3.8.9`.
+The supported runtime floor for `survival` is 3.8-9. The reviewed fixture
+profile uses **survival 3.8-12** with R 4.6.2. In survival 3.8-13,
+`lines.survfit` extends the second event curve in the reviewed `seqedplot`
+example from time 4 to 5 at the same survival probability. The Python artist
+retains the 3.8-12 endpoint. Exact regeneration checks the loaded version
+before running a writer and sets four OpenBLAS workers at R process startup.
+See [the regeneration instructions](../scripts/r_goldens/README.md).
 
 ## Refresh procedure
 
@@ -71,6 +59,8 @@ Currently: `survival >= 3.8.9`.
 2. Extract them without modifying their contents and replace the two vendored
    trees.
 3. Refresh `DATA/`, `DEMOS/`, and the CRAN reference PDFs in `DOCUMENTATION/`.
+   (As of 2026-11-23 `DOCUMENTATION/TraMineR.pdf` is still the 2.2-13 manual; the Rd sources
+   of the vendored 2.2-14 are authoritative until it is replaced.)
 4. Compile both packages into an isolated R library on Ubuntu.
 5. Run every script under `scripts/r_goldens/` with `R_LIBS` pointing at that
    library.

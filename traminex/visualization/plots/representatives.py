@@ -20,9 +20,8 @@ import numpy as np
 
 from ..._rformat import r_as_character, r_number_text, r_round
 from ...cluster import seqrep
-from ...diss import disscenter
-from ...repseq_rf import seqrf
-from ...sequences import _require_stslist
+from ...repseq_rf import _medoid_index, _power_distances, _quality_ratios, seqrf
+from ...sequences import _require_stslist, _weight_sum_dtype
 from ..palette import _state_color, ensure_cmap
 from ..ticks import _apply_time_axis_on_cells
 from ..utils import _close_new_figures_on_error
@@ -80,10 +79,20 @@ def _wtd_fivenum(x, weights):
         return np.full(5, np.nan)
     order = np.argsort(x, kind="stable")
     x, weights = x[order], weights[order]
-    n = float(weights.sum())
+    # Hinge locations depend on ranks in the mass distribution. Preserve both
+    # the total and its quarter positions when the input uses an extreme scale.
+    dtype = _weight_sum_dtype(weights, weights.size)
+    if np.max(weights) < np.finfo(float).tiny:
+        dtype = np.longdouble
+    weights = weights.astype(dtype, copy=False)
+    n = weights.sum()
     if n == 0:
         return np.full(5, np.nan)
     if equalweights:
+        # Tukey's five numbers of the values: R uses n = sum(weights), which for a
+        # common weight other than 1 indexes past the data and returns NA
+        # (TX-INT-20261122-030, a recorded correction of R).
+        n = float(x.size)
         half = 0.5 * np.floor(0.5 * (n + 3))
         d = np.array([1.0, half, 0.5 * (n + 1), n + 1 - half, n])
     elif x.size > 1:
@@ -506,18 +515,17 @@ def seqplot_rf(
     # seqplot.rf's own statistic, from squared distances to the group medoids and
     # to the global medoid (seqplot-rf.R:22-24, 139-146), not seqrf's
     # (TX-AUD-20261010-041); it also goes into the figure's quality line.
-    to_global = matrix[:, int(disscenter(matrix, medoids_index="first"))]
+    global_medoid = _medoid_index(matrix, weights=np.ones(seqdata.nseq), squared=False)
+    to_global = matrix[:, global_medoid]
     if "mdsk" in fitted["rf"]:
         groups = len(np.unique(np.asarray(fitted["rf"]["mdsk"])))
         to_group = np.asarray(fitted["rf"]["kmedoid_dist"], dtype=float)
     else:  # k = 1: the one group's medoid is the global medoid, as in R
         groups, to_group = 1, to_global
-    with np.errstate(divide="ignore", invalid="ignore"):
-        # IEEE division as R's: one group or one sequence per group gives NaN/Inf.
-        r2_value = 1.0 - np.float64(np.sum(to_group**2)) / np.float64(np.sum(to_global**2))
-        explained = r2_value / np.float64(groups - 1)
-        unexplained = (1.0 - r2_value) / np.float64(seqdata.nseq - groups)
-        r2, fstat = float(r2_value), float(explained / unexplained)
+    r2, wide_fstat = _quality_ratios(
+        _power_distances(to_global, 2), _power_distances(to_group, 2), groups, seqdata.nseq
+    )
+    fstat = float(wide_fstat)
     shown = {**fitted, "rf": {**fitted["rf"], "R2": r2, "Fstat": fstat}}
     result = seqrfplot(
         seqdata,

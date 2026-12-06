@@ -8,6 +8,136 @@ from numbers import Integral, Real
 from typing import Callable, List, Literal, Optional, ParamSpec, TypeVar, cast
 
 import numpy as np
+import pandas as pd
+
+from ._readonly import _ReadOnlyList
+from ._rformat import r_as_character
+
+
+def _python_id(value: object) -> object:
+    """A NumPy scalar ID as the Python scalar with the same value and text.
+
+    ``seqdef`` and the table conversions give Python IDs; the SPELL conversion gave
+    ``numpy.int64`` ones, which ``json.dumps`` refuses (TX-INT-20261122-072).
+    """
+    if isinstance(value, (np.bool_, np.integer, np.floating, np.str_)):
+        return value.item()
+    return value
+
+
+def _id_keys(value: object) -> tuple[str, str]:
+    """The two text keys an ID is joined on: R's ``as.character`` and Python's ``str``."""
+    return cast(str, r_as_character(value)), str(value)
+
+
+def _validate_sequence_ids(
+    ids: Iterable[object], n_sequences: int, *, name: str = "ids"
+) -> List[object]:
+    """Copy typed IDs, refusing missing values and any collision (TX-INT-20261122-002).
+
+    One rule for every constructor, conversion and ``ids`` reassignment. Python IDs
+    keep their types (NumPy scalars become the equal Python scalars), unlike R's
+    character row names, and must be unique three ways:
+
+    - as values (``1`` and ``1.0``, ``True`` and ``1`` collide);
+    - as R's text (``as.character``, which ``row.names<-`` applies): ``1.0`` and
+      ``"1"``, ``True`` and ``"TRUE"``, ``0.1 + 0.2`` and ``0.3`` (15 significant
+      digits) collide, as live R refuses them; a Python ``int`` is exact, as R's
+      integers are, so ``100000`` and ``"1e+05"`` do not;
+    - as Python's ``str``, the key the sibling libraries join on (``True`` and
+      ``"True"`` collide).
+
+    A missing ID (``None``, ``NaN``, ``pd.NA``, ``pd.NaT``) is refused, as R refuses
+    ``NA``; R accepts a numeric ``NaN`` as the text ``"NaN"``, but ``NaN`` is how
+    pandas and NumPy write a missing number, so it is refused too (a recorded
+    divergence).
+    """
+    values = [_python_id(value) for value in ids]
+    if len(values) != n_sequences:
+        message = (
+            "invalid 'row.names' length"
+            if name == "row.names"
+            else f"ids must have length {n_sequences}"
+        )
+        raise ValueError(message)
+    for value in values:
+        missing = pd.isna(value)
+        if isinstance(missing, (bool, np.bool_)) and bool(missing):
+            raise ValueError("missing values in 'row.names' are not allowed")
+    if pd.Index(values, dtype=object, tupleize_cols=False).has_duplicates:
+        raise ValueError("duplicate 'row.names' are not allowed")
+    if values and type(values[0]) in (int, str) and all(type(v) is type(values[0]) for v in values):
+        # For a homogeneous vector of plain integers or strings both text maps
+        # are injective. Value uniqueness already establishes text uniqueness.
+        return values
+    for text_key, label in ((r_as_character, "R's as.character"), (str, "Python's str")):
+        seen: dict[str, object] = {}
+        for value in values:
+            text = cast(str, text_key(value))
+            if text in seen:
+                raise ValueError(
+                    "duplicate 'row.names' are not allowed after converting IDs to text: "
+                    f"{seen[text]!r} and {value!r} are both {text!r} in {label}"
+                )
+            seen[text] = value
+    return values
+
+
+def _selected_sequence_ids(ids: List[object] | None, rows: Iterable[int]) -> List[object] | None:
+    """Keep selection order; suffix repeated row labels as R's ``[.data.frame``.
+
+    Existing labels are reserved first, so selecting ``p, p, p.1`` gives
+    ``p, p.2, p.1``. The first occurrence retains the original typed ID. A suffix
+    is chosen so that it collides with no selected ID in either text key of
+    :func:`_validate_sequence_ids`.
+    """
+    if ids is None:
+        return None
+    values = [ids[int(row)] for row in rows]
+    reserved = {key for value in values for key in _id_keys(value)}
+    used: set[str] = set()
+    result: List[object] = []
+    next_suffix: dict[str, int] = {}
+    for value in values:
+        text = str(value)
+        if text in used:
+            suffix = next_suffix.get(text, 1)
+            while f"{text}.{suffix}" in reserved:
+                suffix += 1
+            next_suffix[text] = suffix + 1
+            value = f"{text}.{suffix}"
+            reserved.add(str(value))
+        used.add(str(value))
+        result.append(value)
+    return result
+
+
+def _storage_for_code(data: np.ndarray, code: int) -> np.ndarray:
+    """``data`` when its integer dtype holds ``code``; otherwise a copy in a dtype that does.
+
+    ``STSList`` keeps the caller's integral dtype, so a site that adds a code (a marker
+    folded into the alphabet or inserted, a phantom missing state) widens its own copy
+    first: NumPy refuses to store 128 in ``int8`` (TX-INT-20261122-005).
+    """
+    limits = np.iinfo(data.dtype)
+    if limits.min <= code <= limits.max:
+        return data
+    return data.astype(np.promote_types(data.dtype, np.min_scalar_type(code)))
+
+
+def _integral_argument(value: object, name: str) -> int:
+    """An integer argument given as an int or an integral float (``2`` or ``2.0``).
+
+    R takes both alike; a non-integral number is refused rather than truncated, and a
+    boolean or non-number is refused (TX-INT-20261122-050, -062, -075; reviewer item
+    G2-13: these arguments were truncated with ``int()`` or refused for ``2.0``).
+    """
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise TypeError(f"{name} must be a whole number")
+    number = float(value)
+    if not number.is_integer():
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    return int(number)
 
 
 def _validate_sequence_weights(
@@ -29,6 +159,43 @@ def _validate_sequence_weights(
     if np.any(values < 0):
         raise ValueError(f"{name} must be non-negative")
     return values
+
+
+def _weight_sum_dtype(weights: np.ndarray | None, max_terms: int):
+    """Keep ordinary float arithmetic unless a weight reduction risks overflow or underflow."""
+    if weights is not None and weights.size:
+        largest = weights.max()
+        if largest >= np.finfo(float).max / max(1, max_terms):
+            return np.longdouble
+        positive = weights[weights > 0]
+        if positive.size:
+            smallest = positive.min()
+            if smallest < np.finfo(float).tiny or (
+                np.frexp(smallest)[1] - np.frexp(largest)[1]
+                <= np.finfo(float).minexp + int(max_terms).bit_length() + 1
+            ):
+                return np.longdouble
+    return np.float64
+
+
+def _case_weighted_mean(values: np.ndarray, weights: np.ndarray | None) -> float:
+    """Average case scores on positive support; an empty population contributes zero."""
+    if weights is None:
+        return float(values.mean()) if values.size else 0.0
+    present = weights > 0
+    if not np.any(present):
+        return 0.0
+    mass = weights[present].astype(np.longdouble)
+    return float(np.sum(values[present] * mass) / mass.sum())
+
+
+def _sampling_probabilities(weights: np.ndarray) -> np.ndarray:
+    """Normalize finite case masses before conversion to the RNG's float64 format."""
+    mass = weights.astype(_weight_sum_dtype(weights, weights.size), copy=False)
+    total = mass.sum()
+    if total == 0:
+        raise ValueError("sampling probabilities require a positive total case weight")
+    return np.asarray(mass / total, dtype=float)
 
 
 def _validate_analytical_weights(
@@ -55,6 +222,41 @@ def _validate_analytical_weights(
     return weights.tolist()
 
 
+class _CaseIDs:
+    """Keep immutable typed IDs internally and provide list-compatible snapshots."""
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return None
+        values = instance.__dict__.get("_case_ids")
+        return None if values is None else _ReadOnlyList(values)
+
+    def __set__(self, instance, value):
+        data = instance.__dict__.get("data")
+        ids = None
+        if value is not None and isinstance(data, np.ndarray) and data.ndim == 2:
+            ids = tuple(_validate_sequence_ids(value, data.shape[0]))
+        instance.__dict__["_case_ids"] = ids
+
+
+class _CaseWeights:
+    """A validated float64 snapshot. A fresh view also isolates ndarray shape/dtype edits."""
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return None  # Dataclasses uses the class-level value as the constructor default.
+        storage = instance.__dict__.get("_weight_bytes")
+        return None if storage is None else np.frombuffer(storage, dtype=float)
+
+    def __set__(self, instance, value):
+        data = instance.__dict__.get("data")
+        storage = None
+        if value is not None and isinstance(data, np.ndarray) and data.ndim == 2:
+            values = _validate_sequence_weights(value, data.shape[0])
+            storage = values.tobytes()
+        instance.__dict__["_weight_bytes"] = storage
+
+
 @dataclass
 class STSList:
     """State sequence list.
@@ -67,9 +269,11 @@ class STSList:
     - xtlab/xtstep/tick_last: axis info for plotting
     - nr/void: symbols for missing and void and their codes, if available;
       declared marker codes may lie outside the ordinary alphabet
-    - weights: optional per-sequence weights
+    - weights: optional per-sequence weights, read-only. To edit, copy the vector,
+      change the copy, and assign the complete vector back to validate it.
     - start: starting time (int)
-    - ids: optional row identities, aligned with sequences
+    - ids: optional nonmissing row identities, aligned with sequences and
+      unique as Python values, Python text and R text. Assign a new list to change IDs.
     - missing_color: display color for missing states
     - issues: optional issue categories mapped to 1-based sequence indexes
     """
@@ -85,26 +289,19 @@ class STSList:
     void: str = "%"
     nr_code: Optional[int] = None
     void_code: Optional[int] = None
-    weights: Optional[np.ndarray] = None
+    weights: Optional[np.ndarray] = cast(Optional[np.ndarray], _CaseWeights())
     start: int = 1
-    ids: Optional[List[object]] = None
+    ids: Optional[List[object]] = cast(Optional[List[object]], _CaseIDs())
     missing_color: str = "darkgrey"
     issues: Optional[dict[str, list[int]]] = None
 
-    def __setattr__(self, name: str, value: object) -> None:
-        data = self.__dict__.get("data")
-        if (
-            name == "weights"
-            and value is not None
-            and isinstance(data, np.ndarray)
-            and data.ndim == 2
-        ):
-            value = _validate_sequence_weights(
-                value,
-                data.shape[0],
-                name="weights",
-            )
-        super().__setattr__(name, value)
+    def __setstate__(self, state: dict) -> None:
+        """Restore validated metadata, including pre-snapshot pickles."""
+        self.__dict__.update(state)
+        if "weights" in state:
+            self.weights = self.__dict__.pop("weights")
+        if "ids" in state:
+            self.ids = self.__dict__.pop("ids")
 
     def __post_init__(self) -> None:
         if not isinstance(self.data, np.ndarray):
@@ -168,16 +365,6 @@ class STSList:
                 raise ValueError(
                     f"data contains undeclared state code {int(np.min(invalid_codes))}"
                 )
-        if self.weights is not None:
-            self.weights = _validate_sequence_weights(
-                self.weights,
-                self.data.shape[0],
-                name="weights",
-            )
-        if self.ids is not None:
-            if len(self.ids) != self.data.shape[0]:
-                raise ValueError(f"ids must have length {self.data.shape[0]}")
-            self.ids = list(self.ids)
         if self.issues is not None:
             if not isinstance(self.issues, dict):
                 raise TypeError("issues must be a dictionary")
@@ -305,9 +492,10 @@ class STSList:
         For a declared external ``nr_code``/``void_code`` (a code outside
         ``range(len(alphabet))``) this returns a copy with the marker folded
         into the alphabet: when the marker text already names an alphabet
-        member that no cell uses (the combined objects ``group_compare``
-        builds from an in-alphabet source leave such a slot behind), the
-        external code is merged into that existing slot; when a real state
+        member that no cell uses, that entry is the marker, as an alphabet
+        entry spelled like nr or void is in ``seqdef`` (R identifies the two
+        as well; TX-INT-20261122-055), and the external code is merged into
+        that existing slot; when a real state
         uses that text, the marker is appended under a collision-free spelling
         (``<NR>``, ``<VOID>``) and ``nr``/``void`` take it; otherwise the
         marker text is appended
@@ -335,8 +523,8 @@ class STSList:
         for attribute, marker, code in external:
             slot = result.alphabet.index(marker) if marker in result.alphabet else None
             if slot is not None and slot < original_size and not np.any(self.data == slot):
-                # The marker text names an alphabet slot no cell uses (the
-                # combined objects group_compare builds leave one behind):
+                # The marker text names an alphabet slot no cell uses: that
+                # entry is the marker, as in seqdef (TX-INT-20261122-055), so
                 # merge into it rather than append a duplicate symbol.
                 new_code = slot
             else:
@@ -358,6 +546,7 @@ class STSList:
                     result.labels.append(text)
                 if result.cpal is not None:
                     result.cpal.append(self.missing_color if attribute == "nr_code" else "white")
+            result.data = _storage_for_code(result.data, new_code)
             result.data[masks[code]] = new_code
             setattr(result, attribute, new_code)
         return result
@@ -603,6 +792,8 @@ def seqgen_missing(
             if missing_type in needed_types:
                 codes[missing_type] = _seqgen_missing_code(result, missing_type)
 
+    if codes:
+        result.data = _storage_for_code(result.data, max(codes.values()))
     for row in selected:
         gap_count = int(np.rint(gap_draws[row] * max_length))
         gaps = rng.choice(max_length, size=gap_count, replace=False)

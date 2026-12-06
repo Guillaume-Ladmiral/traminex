@@ -8,6 +8,13 @@ DIVERGENCE, none as EXACT. The dedicated grammar-of-graphics library is the sibl
 `py_seqplot`: a plotnine port of ggseqplot that depends on traminex and
 reimplements no sequence numerics.
 
+A sorted index plot labels the displayed cases with their original IDs.
+For six rows sorted by `[3, 1, 2, 6, 5, 4]`, Python shows 2, 3, 1, 6, 5, 4
+from bottom to top. TraMineR's default visible axis numbers the sorted
+positions 1 through 6. With explicit IDs, the Python labels continue to
+identify the corresponding people.
+
+
 ## Matplotlib/reference layer
 
 Install this layer with `traminex[plot]`. It is not pulled into a core install.
@@ -63,6 +70,8 @@ route over the existing `seqrf` analytical result and supports medoid,
 dissimilarity-to-medoid, or paired panels. Custom color sequences and common
 matplotlib patch properties such as `alpha` and `linewidth` are applied only at
 the rendering boundary and are never forwarded into `seqrf` analytics.
+The RF quality caption uses squared-cost ratios. Distances shown in the
+medoid panels use the supplied distance units.
 
 `plot_SAMM(result, type=...)` selects transition rows by origin state and
 delegates every supported `seqplot` type. `plot_seqimplic(result, ...)` applies

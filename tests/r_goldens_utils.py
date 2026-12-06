@@ -19,6 +19,7 @@ that produced it; keep those lines when regenerating.
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
 import numpy as np
@@ -134,3 +135,20 @@ def assert_matches_golden(actual, name: str, *, atol: float = R_GOLDEN_ATOL) -> 
         actual.shape == golden.shape
     ), f"shape {actual.shape} != golden shape {golden.shape} for '{name}'"
     np.testing.assert_allclose(actual, golden, rtol=0, atol=atol)
+
+
+def assert_structural_poisson_reference(result, family: str, case: str) -> None:
+    """Compare the original observed tables and their independent R GLM fits."""
+    path = R_GOLDENS_DIR.parent / "references" / "domassoc_structural_poisson.csv"
+    with path.open(newline="", encoding="utf-8") as stream:
+        rows = [
+            row for row in csv.DictReader(stream) if (row["family"], row["case"]) == (family, case)
+        ]
+    assert list(result.index) == [row["pair"] for row in rows]
+    for row in rows:
+        pair = row["pair"]
+        counts = np.array([float(value) for value in row["counts"].split(";")])
+        shape = (int(row["rows"]), int(row["columns"]))
+        np.testing.assert_array_equal(result.attrs["cross_tables"][pair], counts.reshape(shape))
+        want = [float(row[column]) for column in result.columns]
+        np.testing.assert_allclose(result.loc[pair], want, rtol=0, atol=R_GOLDEN_ATOL)

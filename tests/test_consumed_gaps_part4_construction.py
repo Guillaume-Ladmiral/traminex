@@ -49,7 +49,6 @@ def _same(left: STSList, right: STSList) -> bool:
 @pytest.mark.parametrize(
     "data",
     [
-        pytest.param(["AB", "BA"], id="flat list of strings"),
         pytest.param(np.zeros((2, 2, 2)), id="three-dimensional array"),
         pytest.param(
             [
@@ -63,6 +62,14 @@ def _same(left: STSList, right: STSList) -> bool:
 def test_seqdef_refuses_what_is_not_a_two_dimensional_table(data):
     with pytest.raises(ValueError, match="seqdef expects a 2D table of states"):
         tx.seqdef(data)
+
+
+def test_seqdef_reads_a_flat_list_of_strings_as_one_column():
+    # Live R reads a character vector as a one-column matrix (reviewer item G1-08;
+    # tests/test_seqdef_input_forms.py holds R's values).
+    flat = tx.seqdef(["AB", "BA"])
+    assert flat.data.shape == (2, 1)
+    assert flat.to_strings() == tx.seqdef([["AB"], ["BA"]]).to_strings() == ["AB", "BA"]
 
 
 # --- seqdef: var= column selection ---------------------------------------------------------------
@@ -117,8 +124,10 @@ def test_one_sequence_takes_a_text_id():
 def test_seqdef_refuses_spell_formats_for_an_existing_object_or_a_nested_list():
     with pytest.raises(ValueError, match="SPS/SPELL input must be a data frame or matrix"):
         tx.seqdef(tx.seqdef(FRAME), informat="SPS")
-    with pytest.raises(ValueError, match="must be one-dimensional and contain only strings"):
-        tx.seqdef([["(A,2)", "(B,1)"], ["(B,3)", None]], informat="SPS")
+    # Nested lists are rows, read like the same rows as a 2-D array (reviewer item G1-07).
+    rows = [["(A,2)", "(B,1)"], ["(B,3)", None]]
+    as_array = tx.seqdef(np.array(rows, dtype=object), informat="SPS")
+    assert tx.seqdef(rows, informat="SPS").to_strings() == as_array.to_strings()
 
 
 VOIDED = pd.DataFrame({"a": ["A", "B", "A"], "b": ["B", None, "A"], "c": [None, None, "B"]})

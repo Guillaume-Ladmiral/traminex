@@ -19,19 +19,23 @@ def _validate_substitution_array(
     if timevarying:
         if array.ndim not in {2, 3}:
             raise ValueError("subm_base array must be 2D [K,K] or 3D [L,K,K]")
-        expected = (
-            (state_count, state_count) if array.ndim == 2 else (length, state_count, state_count)
-        )
-        if array.shape != expected:
-            raise ValueError(f"subm_base array has shape {array.shape}; expected {expected}")
     else:
         if array.ndim == 3:
             raise ValueError("a 3D subm_base requires subm_timevarying=True")
         if array.ndim != 2:
             raise ValueError("subm_base array must be 2D [K,K]")
-        expected = (state_count, state_count)
-        if array.shape != expected:
-            raise ValueError(f"subm_base array has shape {array.shape}; expected {expected}")
+    # One row and column per state, at least the observed ones: rows of states no code
+    # uses are never read (TX-INT-20261122-063: a full-alphabet matrix was refused).
+    states = array.shape[-1]
+    if (
+        array.shape[-2] != states
+        or states < state_count
+        or (array.ndim == 3 and array.shape[0] != length)
+    ):
+        expected = "[K,K]" if array.ndim == 2 else f"[{length},K,K]"
+        raise ValueError(
+            f"subm_base array has shape {array.shape}; expected {expected} with K >= {state_count}"
+        )
 
     if not np.all(np.isfinite(array)):
         raise ValueError("subm_base costs must be finite")
@@ -39,7 +43,25 @@ def _validate_substitution_array(
         raise ValueError("subm_base costs must be non-negative")
     if not np.all(np.diagonal(array, axis1=-2, axis2=-1) == 0):
         raise ValueError("subm_base must have a zero diagonal")
-    return array
+    return array[..., :state_count, :state_count]
+
+
+_WRAPPER_KEYS = ("method", "indel", "indel_by_pos", "subm", "subm_by_pos")
+
+
+def _forwarded_options(kwargs: dict) -> object:
+    """Refuse the pairwise keys omloc sets itself; pop and return ``trate_weights``.
+
+    They failed inside ``pairwise`` with "got multiple values for keyword argument"
+    (TX-INT-20261122-063); the wrapper's own options set them.
+    """
+    for key in _WRAPPER_KEYS:
+        if key in kwargs:
+            raise TypeError(
+                f"omloc sets '{key}' itself from indel_method, indel_base, indel_scale, "
+                "indel_smooth, subm_base and subm_timevarying; use those instead"
+            )
+    return kwargs.pop("trate_weights", None)
 
 
 def omloc(
@@ -93,8 +115,8 @@ def omloc(
         Base substitution specification:
         - "TRATE": compute from transition rates (time-varying if subm_timevarying=True)
         - "CONSTANT": constant off-diagonal costs
-        - np.ndarray: use ``(K, K)`` globally, or ``(K, K)`` / ``(L, K, K)``
-          when ``subm_timevarying=True``
+        - np.ndarray: ``(K, K)``, or ``(L, K, K)`` with ``subm_timevarying=True``;
+          K may exceed the observed codes (rows of unused states are not read)
         - float: scalar substitution cost
 
     trate_smoothing : float, default 0.0 (R-faithful; no smoothing)
@@ -110,9 +132,9 @@ def omloc(
         Distance normalization: None, "length", "max"
 
     **kwargs
-        Additional arguments passed to `pairwise()` (e.g., deduplicate,
-        condensed). ``trate_weights`` is consumed by this wrapper when
-        ``subm_base="TRATE"`` and is not forwarded to regular OM.
+        Further `pairwise()` options (e.g. deduplicate, condensed); the keys omloc
+        sets itself (method, indel, indel_by_pos, subm, subm_by_pos) are refused.
+        ``trate_weights`` is consumed with ``subm_base="TRATE"``, not forwarded.
 
     Returns
     -------
@@ -178,7 +200,7 @@ def omloc(
 
     length = seqmat.shape[1]
     state_count = int(seqmat.max()) + 1
-    trate_weights_arg = kwargs.pop("trate_weights", None)
+    trate_weights_arg = _forwarded_options(kwargs)
     is_trate = isinstance(subm_base, str) and subm_base.upper() == "TRATE"
     trate_weights: np.ndarray | None = None
     if trate_weights_arg is not None:
@@ -193,7 +215,7 @@ def omloc(
             raise ValueError("trate_weights must be finite")
         if np.any(trate_weights < 0):
             raise ValueError("trate_weights must be non-negative")
-        if float(trate_weights.sum()) <= 0:
+        if not np.any(trate_weights > 0):
             raise ValueError("trate_weights must have a positive total")
 
     # Compute position-dependent indel costs

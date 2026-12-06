@@ -521,8 +521,17 @@ def _asymmetric_cost_slices(costs) -> int:
 
 
 def _cost_array_is_asymmetric(costs) -> bool:
-    """Return whether the final two axes differ beyond the existing R tolerance."""
-    return _asymmetric_cost_slices(costs) > 0
+    """Return whether reversing a comparison can change its cost: any exact difference.
+
+    This decides whether pairs must be evaluated in R's first-occurrence order over
+    distinct sequences, which TraMineR always does; R's warning tolerance (1e-7 times the
+    largest cost, :func:`_asymmetric_cost_slices`) only decides whether to warn
+    (TX-INT-20261122-003: below it, identical rows met others in opposite directions).
+    """
+    array = np.asarray(costs, dtype=float)
+    if array.ndim < 2 or array.shape[-1] != array.shape[-2] or array.size == 0:
+        return False
+    return not np.array_equal(array, np.swapaxes(array, -1, -2), equal_nan=True)
 
 
 def _warn_asymmetric_costs(costs, *, stacklevel: int) -> None:
@@ -823,7 +832,11 @@ def _refuse_invalid_fixed_costs(method: str, subm: object, rows: list[np.ndarray
         )
     # A NaN or infinite cost between observed states is refused, as on the dense OM
     # route; one no row can reach stays accepted (docs/API_PARITY.md; TX-AUD-20261019-010).
-    codes = np.concatenate([np.asarray(row, dtype=int).ravel() for row in rows]) if rows else []
+    codes: np.ndarray = (
+        np.concatenate([np.asarray(row, dtype=int).ravel() for row in rows])
+        if rows
+        else np.array([], dtype=int)
+    )
     if not _observed_substitution_costs_are_finite(costs, np.asarray(codes, dtype=int)):
         raise ValueError(f"{method} substitution costs must be finite")
     if np.any(costs < 0):
@@ -1994,10 +2007,11 @@ def dur_cosine_distance(a: np.ndarray, b: np.ndarray, K: int) -> float:
     v = _dur_vector(b, K)
     nu = np.linalg.norm(u)
     nv = np.linalg.norm(v)
-    if nu == 0.0 or nv == 0.0:
+    if nu == 0.0 or nv == 0.0 or np.array_equal(u, v):
         return 0.0
     cos = float(np.dot(u, v) / (nu * nv))
-    return float(1.0 - cos)
+    # 1 - cos lies in [0, 1]; rounding gave identical shares -2.2e-16 (TX-INT-20261122-059).
+    return max(0.0, 1.0 - cos)
 
 
 def dur_chi2_distance(a: np.ndarray, b: np.ndarray, K: int, eps: float = 1e-12) -> float:
@@ -2502,6 +2516,24 @@ def _validate_low_level_dhd_costs(subm, *, length: int, observed_states: int) ->
     return costs
 
 
+def _fixed_position_sums(
+    a: np.ndarray, b: np.ndarray, left: np.ndarray, right: np.ndarray, costs: np.ndarray
+) -> np.ndarray:
+    """Position-cost sums for a bounded batch of directed pairs.
+
+    The gathered rows are contiguous, so NumPy uses the same reduction order
+    as the former one-pair ``costs[t, a, b].sum()``. Keeping this reduction
+    avoids last-bit changes from a sequential JIT/C++ accumulator.
+    Callers bound the batch by both pair count and sequence width.
+    """
+    first, second = a[left], b[right]
+    values = (
+        costs[first, second] if costs.ndim == 2 else costs[np.arange(a.shape[1]), first, second]
+    )
+    with np.errstate(over="ignore"):
+        return values.sum(axis=1)
+
+
 def _pairwise_dhd_explicit_subm(seqmat: np.ndarray, subm: np.ndarray) -> np.ndarray:
     """Raw DHD/HAM sums with a caller-supplied substitution matrix (``seqdist(sm=...)``).
 
@@ -2522,15 +2554,17 @@ def _pairwise_dhd_explicit_subm(seqmat: np.ndarray, subm: np.ndarray) -> np.ndar
         sm_t = M
     else:
         raise ValueError("DHD subm must be a 2D (K,K) or 3D (L,K,K) array")
-    tpos = np.arange(L)
-
-    def distance(a: int, b: int) -> float:
-        with np.errstate(over="ignore"):
-            return float(sm_t[tpos, seqmat[a], seqmat[b]].sum())
-
-    if _cost_array_is_asymmetric(sm_t):
-        return _pairwise_apply_stable_unique(seqmat, distance)
-    return _pairwise_apply(n, distance)
+    distances = np.zeros((n, n), dtype=float)
+    for left, right, write in _pair_blocks(seqmat, _cost_array_is_asymmetric(sm_t)):
+        values = _in_batches(
+            lambda lo, ro: _fixed_position_sums(seqmat, seqmat, lo, ro, M),
+            left,
+            right,
+            L,
+            depth=3,
+        )
+        write(distances, values)
+    return distances
 
 
 def _is_legacy_dhd(kwargs: dict) -> bool:
@@ -2629,7 +2663,7 @@ def _resolve_global_pdotj(global_pdotj: object, K: int) -> np.ndarray | None:
             "global_pdotj='obs' is resolved by seqdist, which has the sequence "
             "object seqmeant needs; pass a vector of proportions here"
         )
-    values = np.asarray(global_pdotj, dtype=float).ravel()
+    values = np.asarray(global_pdotj, dtype=np.longdouble).ravel()
     if values.ndim != 1 or values.shape[0] != K:
         raise ValueError("global_pdotj length must equal n_states")
     if np.any(values < 0) or not values.sum() > 0:
@@ -2761,7 +2795,7 @@ def _chi2_euclid_pairwise(
         # R never weights EUCLID (seqdist-CHI2.R:7 sets weighted <- FALSE), so its
         # state support counts every sequence once (TX-AUD-20261010-067).
         if metric != "euclid":
-            w = validated
+            w = validated.astype(np.longdouble)
     if breaks is None:
         intervals = _interval_breaks(L, int(step), bool(overlap))
     else:
@@ -2783,7 +2817,7 @@ def _chi2_euclid_pairwise(
             last[ndot == 0] = 0.0
         else:  # chi2
             if global_pdotj is not None:
-                last = np.asarray(global_pdotj, dtype=float).copy()
+                last = global_pdotj.copy()
                 if last.ndim != 1 or last.shape[0] != K:
                     raise ValueError("global_pdotj length must equal n_states")
                 last[ndot == 0] = 0.0
@@ -2798,7 +2832,7 @@ def _chi2_euclid_pairwise(
             col_vectors.append(P[:, k])
             pdotj_vals.append(last[k])
     allmat = np.stack(col_vectors, axis=1)
-    pdotj = np.asarray(pdotj_vals, dtype=float)
+    pdotj = np.asarray(pdotj_vals)
     keep = pdotj > 0
     allmat = allmat[:, keep]
     inv = 1.0 / pdotj[keep]
@@ -2851,7 +2885,8 @@ def _pad_kweights(kweights, L: int) -> np.ndarray:
     """Validate kweights and pad/truncate them to length L (seqdist.R:265-273, 655).
 
     R refuses a non-numeric or negative vector (a NaN fails the same check),
-    recycles a scalar over the sequence length, and zero-pads a short vector.
+    recycles a scalar or any length-1 vector over the sequence length, and
+    zero-pads a short vector.
     """
     if kweights is None:
         return np.ones(L, dtype=float)
@@ -2860,8 +2895,10 @@ def _pad_kweights(kweights, L: int) -> np.ndarray:
         src = np.asarray(kweights, dtype=float)
     except (TypeError, ValueError):
         raise ValueError(refusal) from None
-    if src.ndim == 0:
-        src = np.full(L, float(src))
+    if src.ndim == 0 or src.shape == (1,):
+        # R recycles any length-1 kweights (seqdist.R:265-268), [0.5] as 0.5
+        # (TX-INT-20261122-015).
+        src = np.full(L, float(src.reshape(-1)[0]))
     if src.ndim != 1 or np.any(np.isnan(src)) or np.any(src < 0):
         raise ValueError(refusal)
     kw = np.zeros(L, dtype=float)
@@ -3104,8 +3141,14 @@ def _subseq_rows_impl(
             return float("nan")
         return float(np.sqrt(sq)) if sq > 0.0 else 0.0
 
+    # TraMineR evaluates the distinct sequences in first-occurrence order and copies each
+    # value to the duplicates; with an asymmetric prox that order shows, so it is followed
+    # exactly as for asymmetric substitution costs (TX-INT-20261122-014).
+    asymmetric_prox = prox is not None and not np.array_equal(
+        np.asarray(prox, dtype=float), np.asarray(prox, dtype=float).T
+    )
     if batched:
-        return _pairwise_apply_batched(seqs, False, count_batch, finish, identical)
+        return _pairwise_apply_batched(seqs, asymmetric_prox, count_batch, finish, identical)
 
     def dist(i: int, j: int) -> float:
         answer = identical(i, j)
@@ -3114,7 +3157,9 @@ def _subseq_rows_impl(
         ks = min(len(seqs[i]), len(seqs[j]))
         return finish(i, j, counts(i, j, ks))
 
-    return _pairwise_apply(n, dist)
+    return (
+        _pairwise_apply_stable_unique(seqs, dist) if asymmetric_prox else _pairwise_apply(n, dist)
+    )
 
 
 def _subseq_pairwise(seqmat: np.ndarray, method: str, kwargs: dict) -> np.ndarray:
@@ -3678,6 +3723,18 @@ def _pairwise_rows_omloc(seqs: list[np.ndarray], kwargs: dict) -> np.ndarray:
     return _pairwise_apply_for_costs(seqs, kwargs.get("subm", 2.0), dist)
 
 
+def _row_engine_options(options: dict) -> bool:
+    """Prepare the row engine's options in place; pop and return ``_allow_zero_indel``.
+
+    ``subm`` is converted as the public entry points convert it (``_as_cost_matrix``), so a
+    NumPy or 0-d scalar is a float and nested lists an array (reviewer item G4A-06: such a
+    scalar reached matrix indexing).
+    """
+    if "subm" in options:
+        options["subm"] = _as_cost_matrix(options["subm"])
+    return bool(options.pop("_allow_zero_indel", False))
+
+
 def _pairwise_rows(
     input_rows: list[np.ndarray],
     method: str,
@@ -3771,7 +3828,7 @@ def _pairwise_rows(
     # method kwarg only for methods whose preprocessing consumes weights.
     if mu in {"CHI2", "OMSTRAN"} and row_weights is not None:
         options["weights"] = row_weights
-    allow_zero_indel = bool(options.pop("_allow_zero_indel", False))
+    allow_zero_indel = _row_engine_options(options)
     validate_pairwise_kwargs(mu, options, dispatcher=False)
     if mu in _CHECKED_COST_METHODS:
         _refuse_invalid_fixed_costs(mu, options.get("subm", None), rows)
@@ -3962,6 +4019,12 @@ def _as_cost_matrix(subm: object) -> object:
     as R refuses a logical or complex ``sm`` (batch-9 review M-5). Strings and arrays are
     returned unchanged.
     """
+    from .costs import SeqCostMatrix
+
+    if isinstance(subm, SeqCostMatrix):
+        # seqcost follows R's (from, to, time) layout. Bare arrays already
+        # follow the distance kernels' (time, from, to) convention.
+        return np.moveaxis(subm.values, -1, 0)
     if isinstance(subm, (list, tuple)):
         return np.asarray(subm, dtype=float)
     if is_refused_cost_scalar(subm):
@@ -3969,6 +4032,83 @@ def _as_cost_matrix(subm: object) -> object:
     if isinstance(subm, (Real, np.number)) or (isinstance(subm, np.ndarray) and subm.ndim == 0):
         return float(subm)
     return subm
+
+
+def _compact_state_codes(seqmat: np.ndarray) -> tuple[np.ndarray, int]:
+    """The codes renumbered 0..k-1 over the k observed states, and k.
+
+    DUR and JSD_TRANS compare state shares and transition shares, which unobserved states
+    leave unchanged; sizing their arrays by the largest code made sparse codes cost memory
+    and time in proportion to it (reviewer item G4A-05).
+    """
+    if seqmat.size == 0:
+        return seqmat, 0
+    states, dense = np.unique(seqmat, return_inverse=True)
+    return dense.reshape(seqmat.shape).astype(np.int64), int(states.size)
+
+
+def _extension_distances(
+    seqmat: np.ndarray, mu: str, kwargs: dict, *, external_reference: bool = False
+) -> np.ndarray:
+    """Compare all rows, or compare each source row to the appended reference."""
+    n = len(seqmat)
+
+    def compare(distance):
+        if external_reference:
+            return np.fromiter((distance(i, n - 1) for i in range(n - 1)), float, count=n - 1)
+        return _pairwise_apply(n, distance)
+
+    if mu == "WHAM":
+        # weighted Hamming with optional per-position weights; normalized by sum of weights
+        w = kwargs.get("weights", None)
+        if w is not None:
+            w = np.asarray(w, dtype=float)
+            if w.ndim != 1 or w.shape[0] != seqmat.shape[1]:
+                raise ValueError(
+                    "weights must be one-dimensional with length equal to sequence length"
+                )
+            if not np.all(np.isfinite(w)) or np.any(w < 0) or not np.any(w > 0):
+                raise ValueError("weights must be finite, non-negative, and have a positive sum")
+            with np.errstate(over="ignore"):
+                s = float(w.sum())
+            if not np.isfinite(s):
+                w = w / float(w.max())
+                s = float(w.sum())
+            return compare(
+                lambda i, j: float(np.dot(w, (seqmat[i] != seqmat[j]).astype(float))) / s
+            )
+        else:
+            return compare(lambda i, j: ham_distance(seqmat[i], seqmat[j]))
+    if mu == "DUR":
+        seqmat, K = _compact_state_codes(seqmat)
+        metric = str(kwargs.get("metric", "l1")).lower()
+        if metric == "l1":
+            return compare(lambda i, j: dur_l1_distance(seqmat[i], seqmat[j], K))
+        if metric == "cos":
+            return compare(lambda i, j: dur_cosine_distance(seqmat[i], seqmat[j], K))
+        if metric == "chi2":
+            if _HAVE_NUMBA:
+                if external_reference:
+                    return compare(lambda i, j: _chi2_distance_nb(seqmat[i], seqmat[j], K))
+                return _pairwise_chi2_nb(seqmat, K)
+            return compare(lambda i, j: dur_chi2_distance(seqmat[i], seqmat[j], K))
+        raise ValueError("Unsupported DUR metric: %r" % metric)
+    if mu == "JSD_TRANS":
+        seqmat, K = _compact_state_codes(seqmat)
+        # Only positive shares enter the logarithm (a > 0, m >= a / 2), so no
+        # constant is needed: with the default 0 a pair of disjoint transition
+        # distributions is ln 2 apart, the divergence's definition (batch-15 review M-2).
+        eps = float(kwargs.get("eps", 0.0))
+        if not np.isfinite(eps) or eps < 0:
+            raise ValueError("eps must be finite and non-negative")
+        if _HAVE_NUMBA:
+            if external_reference:
+                return compare(
+                    lambda i, j: _jsd_transition_distance_nb(seqmat[i], seqmat[j], K, eps)
+                )
+            return _pairwise_jsd_transition_nb(seqmat, K, eps)
+        return compare(lambda i, j: jsd_transition_distance(seqmat[i], seqmat[j], K, eps=eps))
+    raise ValueError(f"Unknown extension method: {mu}")
 
 
 def pairwise(seqmat: np.ndarray, method: str = "OM", **kwargs) -> np.ndarray:
@@ -4023,27 +4163,8 @@ def pairwise(seqmat: np.ndarray, method: str = "OM", **kwargs) -> np.ndarray:
             "HAM supports norm in {None,'none','maxlength','auto'}; "
             "'gmean'/'maxdist' are not implemented (use OM or norm='maxlength')"
         )
-    if mu == "WHAM":
-        # weighted Hamming with optional per-position weights; normalized by sum of weights
-        w = kwargs.get("weights", None)
-        if w is not None:
-            w = np.asarray(w, dtype=float)
-            if w.ndim != 1 or w.shape[0] != seqmat.shape[1]:
-                raise ValueError(
-                    "weights must be one-dimensional with length equal to sequence length"
-                )
-            if not np.all(np.isfinite(w)) or np.any(w < 0) or not np.any(w > 0):
-                raise ValueError("weights must be finite, non-negative, and have a positive sum")
-            with np.errstate(over="ignore"):
-                s = float(w.sum())
-            if not np.isfinite(s):
-                w = w / float(w.max())
-                s = float(w.sum())
-            return _pairwise_apply(
-                n, lambda i, j: float(np.dot(w, (seqmat[i] != seqmat[j]).astype(float))) / s
-            )
-        else:
-            return _pairwise_apply(n, lambda i, j: ham_distance(seqmat[i], seqmat[j]))
+    if mu in {"WHAM", "DUR", "JSD_TRANS"}:
+        return _extension_distances(seqmat, mu, kwargs)
     if mu == "OM":
         if np.ndim(kwargs.get("indel", 1.0)) == 1:
             # A per-state indel vector: the row engine computes it, as the
@@ -4229,31 +4350,6 @@ def pairwise(seqmat: np.ndarray, method: str = "OM", **kwargs) -> np.ndarray:
             if L > 0:
                 D = D / float(2 * L)
         return D
-    if mu == "DUR":
-        K = int(seqmat.max()) + 1 if seqmat.size else 0
-        metric = str(kwargs.get("metric", "l1")).lower()
-        if metric == "l1":
-            return _pairwise_apply(n, lambda i, j: dur_l1_distance(seqmat[i], seqmat[j], K))
-        if metric == "cos":
-            return _pairwise_apply(n, lambda i, j: dur_cosine_distance(seqmat[i], seqmat[j], K))
-        if metric == "chi2":
-            if _HAVE_NUMBA:
-                return _pairwise_chi2_nb(seqmat, K)
-            return _pairwise_apply(n, lambda i, j: dur_chi2_distance(seqmat[i], seqmat[j], K))
-        raise ValueError("Unsupported DUR metric: %r" % metric)
-    if mu == "JSD_TRANS":
-        K = int(seqmat.max()) + 1 if seqmat.size else 0
-        # Only positive shares enter the logarithm (a > 0, m >= a / 2), so no
-        # constant is needed: with the default 0 a pair of disjoint transition
-        # distributions is ln 2 apart, the divergence's definition (batch-15 review M-2).
-        eps = float(kwargs.get("eps", 0.0))
-        if not np.isfinite(eps) or eps < 0:
-            raise ValueError("eps must be finite and non-negative")
-        if _HAVE_NUMBA:
-            return _pairwise_jsd_transition_nb(seqmat, K, eps)
-        return _pairwise_apply(
-            n, lambda i, j: jsd_transition_distance(seqmat[i], seqmat[j], K, eps=eps)
-        )
     if mu == "DHD":
         subm = kwargs.get("subm", None)
         if isinstance(subm, str):

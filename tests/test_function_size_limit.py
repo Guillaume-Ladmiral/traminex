@@ -25,16 +25,16 @@ MAX_COMPLEXITY = 50
 #: (file, function name) -> (length, complexity), measured at 3579bf12.
 RECORDED = {
     ("traminex/align_p2.py", "seqalign"): (223, 39),
-    ("traminex/diss.py", "dissassoc"): (328, 39),
-    ("traminex/diss_p1.py", "dissrep"): (365, 42),
+    ("traminex/diss.py", "dissassoc"): (306, 37),
+    ("traminex/diss_p1.py", "dissrep"): (360, 41),
     ("traminex/disstree.py", "disstree"): (242, 32),
     ("traminex/distances/__init__.py", "pairwise"): (277, 79),
-    ("traminex/distances/__init__.py", "seqdist"): (1244, 336),
-    ("traminex/distances/_omstran.py", "omstran_transform_rows"): (147, 55),
+    ("traminex/distances/__init__.py", "seqdist"): (1130, 295),
+    ("traminex/distances/_omstran.py", "omstran_transform_rows"): (139, 50),
     ("traminex/distances/omloc.py", "omloc"): (256, 42),
     ("traminex/distances/python_kernels.py", "_pairwise_rows"): (270, 76),
-    ("traminex/distances/python_kernels.py", "pairwise"): (412, 112),
-    ("traminex/events/_object.py", "seqecreate"): (231, 66),
+    ("traminex/distances/python_kernels.py", "pairwise"): (368, 93),
+    ("traminex/events/_object.py", "seqecreate"): (228, 64),
     ("traminex/format.py", "TSE_to_STS"): (
         231,
         61,
@@ -44,13 +44,13 @@ RECORDED = {
         433,
         152,
     ),  # 2026-11-07: states renamed by _rename_states (F-01)
-    ("traminex/multidomain_cat.py", "seqMD"): (221, 63),
-    ("traminex/seqformat.py", "_normalize_spell_input"): (305, 100),
+    ("traminex/multidomain_cat.py", "seqMD"): (219, 60),
+    ("traminex/seqformat.py", "_normalize_spell_input"): (305, 98),
     ("traminex/seqformat.py", "seqformat"): (211, 37),
     ("traminex/stats_complexity.py", "_seqidegrad_correction"): (180, 54),
-    ("traminex/stats_p2.py", "seqpolyads"): (229, 49),
+    ("traminex/stats_p2.py", "seqpolyads"): (226, 46),
     ("traminex/stats_p2.py", "seqrecode"): (243, 63),
-    ("traminex/stats_utils.py", "seqindic"): (355, 68),
+    ("traminex/stats_utils.py", "seqindic"): (353, 66),
     ("traminex/visualization/plots/survival.py", "seqsplot"): (297, 76),
 }
 

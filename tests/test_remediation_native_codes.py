@@ -72,3 +72,17 @@ def test_private_lcs_keeps_valid_negative_and_sparse_int32_labels(codes, want):
     np.testing.assert_array_equal(
         PB.pairwise_lcs(np.array(codes, dtype=np.int32)), [[0, want], [want, 0]]
     )
+
+
+@pytest.mark.parametrize(
+    "shape,message",
+    [((2**32, 0), "freq must have shape"), ((0, 2**32), "too many states")],
+)
+def test_native_dhd_validates_frequency_dimensions_before_narrowing(shape, message):
+    # A zero-size array can describe an axis greater than INT_MAX on a 64-bit host.
+    seq = np.empty((2, 0), dtype=np.int32)
+    freq = np.empty(shape, dtype=float)
+    assert freq.nbytes == 0
+    with pytest.raises(ValueError, match=message):
+        PB.pairwise_dhd(seq, freq)
+    np.testing.assert_array_equal(PB.pairwise_dhd(seq, np.empty((0, 3))), np.zeros((2, 2)))

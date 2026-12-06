@@ -17,70 +17,32 @@ import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from numbers import Real
-from typing import Any, Dict, List, NoReturn, Optional, SupportsIndex, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
-from .._categorical_order import r_seqstatl_order
-from ..sequences import STSList, _require_stslist
+from .._categorical_order import r_character_order, r_character_rank, r_seqstatl_order
+from .._readonly import _ReadOnlyList
+from ..sequences import STSList, _require_stslist, _weight_sum_dtype
 
 
-class _ReadOnlyList(list):
-    """A stored event vector: reads like a ``list``, refuses in-place writes.
+def _sort_by_count_then_collation(items: list) -> None:
+    """Sort ``(label or labels, count, ...)`` records by count, ties in R's collation.
 
-    ``EventSequence`` validates its (id, time, label) triple on assignment and
-    ``SeqElist``'s flat views must describe the same events as its sequences;
-    an in-place write (``append``, item assignment, ...) would slip past both,
-    as ``e.time[1] = nan`` did before its array was frozen (cycle-10 N-19;
-    2026-09-22 audit S5-05). ``+=`` builds a new list, so on an
-    ``EventSequence`` it goes through the validated assignment.
+    The helpers ordered tied labels by code point (B before a and b), while
+    seqecreate's event dictionary uses R's collation (a, b, B) (reviewer item G8-06).
     """
+    labels = sorted(
+        {label for z in items for label in ((z[0],) if isinstance(z[0], str) else z[0])}
+    )
+    rank = r_character_rank(labels)
 
-    __slots__ = ()
+    def key(z):
+        first = z[0]
+        return (-z[1], (rank[first],) if isinstance(first, str) else tuple(rank[x] for x in first))
 
-    @staticmethod
-    def _refuse() -> NoReturn:
-        raise TypeError("this stored event vector is read-only; assign a new vector to change it")
-
-    def __setitem__(self, *args: Any) -> None:
-        self._refuse()
-
-    def __delitem__(self, *args: Any) -> None:
-        self._refuse()
-
-    def append(self, *args: Any) -> None:
-        self._refuse()
-
-    def extend(self, *args: Any) -> None:
-        self._refuse()
-
-    def insert(self, *args: Any) -> None:
-        self._refuse()
-
-    def pop(self, *args: Any) -> Any:
-        self._refuse()
-
-    def remove(self, *args: Any) -> None:
-        self._refuse()
-
-    def clear(self) -> None:
-        self._refuse()
-
-    def sort(self, *args: Any, **kwargs: Any) -> None:
-        self._refuse()
-
-    def reverse(self) -> None:
-        self._refuse()
-
-    def __iadd__(self, other: Iterable[Any]) -> List[Any]:  # type: ignore[override,misc]
-        return list(self) + list(other)
-
-    def __imul__(self, count: SupportsIndex) -> List[Any]:  # type: ignore[override]
-        return list(self) * count
-
-    def __reduce__(self) -> Tuple[type, Tuple[List[Any]]]:
-        return (type(self), (list(self),))
+    items.sort(key=key)
 
 
 def _events_by_id_preserve_ties(
@@ -114,7 +76,7 @@ def frequent_events(events: "EventSequence", min_support: int = 1) -> List[Tuple
     for k, v in counts.items():
         if v >= min_support:
             out.append((k, int(v), (float(v) / float(total)) if total > 0 else 0.0))
-    out.sort(key=lambda z: (-z[1], z[0]))
+    _sort_by_count_then_collation(out)
     return out
 
 
@@ -126,26 +88,37 @@ def events_transition_matrix(
     """Build adjacency matrix of event label transitions (ordered pairs within id).
 
     Returns (labels, M) where M[i,j] counts transitions from labels[i] -> labels[j].
-    If normalize=True, row-normalizes to probabilities.
+    If normalize=True, row-normalizes to probabilities. An absolute count
+    above the float64 range is reported as positive infinity.
     If id_weights provided, transitions from an id are weighted accordingly.
     An id without an entry defaults to weight 1 and unmatched entries are
     inert (reusable mappings) -- mind typos, which silently default.
     """
+    labs, M = _event_transition_counts(events, id_weights)
+    if normalize:
+        row = M.sum(axis=1, keepdims=True)
+        np.divide(M, row, out=M, where=row > 0)
+    with np.errstate(over="ignore"):
+        return labs, M.astype(float, copy=False)
+
+
+def _event_transition_counts(
+    events: "EventSequence", id_weights: Mapping[str, float] | None
+) -> Tuple[List[str], np.ndarray]:
     _require_event_sequence(events)
     weights = _validate_id_weights(id_weights)
-    labs = sorted(set(events.label))
+    labs = r_character_order(sorted(set(events.label)))  # seqecreate's order (G8-06)
     idx = {lab: i for i, lab in enumerate(labs)}
     K = len(labs)
-    M = np.zeros((K, K), dtype=float)
+    # At most one transition per event row; this bounds both a cell and the grand total.
+    weight_values = np.fromiter(weights.values(), dtype=float) if weights else None
+    M = np.zeros((K, K), dtype=_weight_sum_dtype(weight_values, len(events.id)))
     by_id = _events_by_id_preserve_ties(events)
     for pid, items in by_id.items():
         w = 1.0 if weights is None else weights.get(pid, 1.0)
         labs_seq = [lab for _, lab in items]
         for a, b in zip(labs_seq[:-1], labs_seq[1:]):
             M[idx[a], idx[b]] += w
-    if normalize:
-        row = M.sum(axis=1, keepdims=True)
-        M = np.divide(M, row, out=np.zeros_like(M), where=row > 0)
     return labs, M
 
 
@@ -166,6 +139,14 @@ class EventSequence:
     id: List[str]
     time: np.ndarray  # per-event times
     label: List[str]  # per-event labels
+
+    def __getattribute__(self, name: str):
+        value = super().__getattribute__(name)
+        if name in ("id", "label", "time") and self.__dict__.get("_validated"):
+            # Accessors return detached snapshots even for pre-snapshot pickles.
+            # Base list methods and ndarray flags can bypass subclass guards.
+            return _read_only_time(value) if name == "time" else _ReadOnlyList(value)
+        return value
 
     def __post_init__(self) -> None:
         """Validate and defensively normalize the three parallel event vectors."""
@@ -190,6 +171,13 @@ class EventSequence:
                 object.__setattr__(self, field_name, field_value)
             return
         object.__setattr__(self, name, value)
+
+
+def _read_only_time(values: np.ndarray) -> np.ndarray:
+    """Detach the public time vector so changing a view's flags cannot alter events."""
+    times = values.copy()
+    times.flags.writeable = False
+    return times
 
 
 def _validate_event_vectors(
@@ -281,6 +269,8 @@ def events_to_state_sequences(
       to ``ceil(max time)``, so a state entered at a fractional time is still
       represented at the following grid point.
     - Each subject is in the last seen event label until the next event; starts with fill.
+      ``time_grid`` may be in any order (each time gets the state valid at that time)
+      but must not contain missing values.
     - Rows are ordered by sorted id (the pinned contract); note the counting
       helpers group by first appearance instead.
     - Without ``states``, the alphabet is R's ``seqdef`` order of the grid's states
@@ -300,19 +290,17 @@ def events_to_state_sequences(
             grid = np.arange(tmin, tmax + 1)
     else:
         grid = np.asarray(time_grid)
+        if pd.isna(grid).any():
+            raise ValueError("time_grid must not contain missing values")
     L = len(grid)
     rows: list[list[str]] = []
     for pid in ids:
         ev = per.get(pid, [])
-        cur = fill
-        row = []
-        k = 0
-        for t in grid:
-            while k < len(ev) and ev[k][0] <= t:
-                cur = ev[k][1]
-                k += 1
-            row.append(cur)
-        rows.append(row)
+        # The state of the last event at or before each grid time, in any grid order;
+        # a forward-only cursor misread an unsorted grid (TX-INT-20261122-020).
+        times = np.asarray([time for time, _ in ev], dtype=float)
+        last = np.searchsorted(times, np.asarray(grid, dtype=float), side="right") - 1
+        rows.append([ev[position][1] if position >= 0 else fill for position in last])
     matrix = np.asarray(rows, dtype=object).reshape(len(rows), L)
     # Create STSList via seqdef-like process
     observed_states = [str(s) for s in pd.unique(matrix.ravel(order="C").astype(str)).tolist()]
@@ -386,7 +374,7 @@ def frequent_ngrams(
             items.append(
                 (tuple(x._state_for_code(i) for i in k), int(v), float(v) / float(total_positions))
             )
-    items.sort(key=lambda z: (-z[1], z[0]))
+    _sort_by_count_then_collation(items)
     return items
 
 
@@ -415,7 +403,7 @@ def frequent_event_pairs(
     for k, v in counts.items():
         if v >= min_support:
             out.append((k, int(v), (float(v) / float(total_pairs)) if total_pairs > 0 else 0.0))
-    out.sort(key=lambda z: (-z[1], z[0]))
+    _sort_by_count_then_collation(out)
     return out
 
 
@@ -429,14 +417,16 @@ def events_transition_degrees(
     Returns (labels, indegree, outdegree). If normalize=True, divides by total transitions.
     If id_weights provided, weights apply to transitions from an id.
     """
-    _require_event_sequence(events)
-    labs, M = events_transition_matrix(events, normalize=False, id_weights=id_weights)
+    labs, M = _event_transition_counts(events, id_weights)
     indeg = M.sum(axis=0)
     outdeg = M.sum(axis=1)
-    if normalize and M.sum() > 0:
-        indeg = indeg / M.sum()
-        outdeg = outdeg / M.sum()
-    return labs, indeg, outdeg
+    if normalize:
+        total = outdeg.sum()
+        if total > 0:
+            indeg /= total
+            outdeg /= total
+    with np.errstate(over="ignore"):
+        return labs, indeg.astype(float, copy=False), outdeg.astype(float, copy=False)
 
 
 def frequent_event_pairs_timegap(
@@ -451,6 +441,8 @@ def frequent_event_pairs_timegap(
     :func:`frequent_event_pairs` (consecutive pairs only).
     """
     _require_event_sequence(events)
+    if not isinstance(max_gap, Real) or not (max_gap >= 0):  # NaN fails too (G8-07)
+        raise ValueError("max_gap must be a non-negative number")
     by_id = _events_by_id_preserve_ties(events)
     total = 0
     counts: Dict[Tuple[str, str], int] = {}
@@ -468,5 +460,5 @@ def frequent_event_pairs_timegap(
     for k, v in counts.items():
         if v >= min_support:
             out.append((k, int(v), (float(v) / float(total)) if total > 0 else 0.0))
-    out.sort(key=lambda z: (-z[1], z[0]))
+    _sort_by_count_then_collation(out)
     return out

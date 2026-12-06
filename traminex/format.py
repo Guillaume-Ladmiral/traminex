@@ -25,7 +25,13 @@ from .seqformat import (
 from .seqformat import (
     seqformat as _seqformat,
 )
-from .sequences import STSList, _require_stslist, _validate_sequence_weights
+from .sequences import (
+    STSList,
+    _integral_argument,
+    _require_stslist,
+    _validate_sequence_ids,
+    _validate_sequence_weights,
+)
 
 
 def _as_rectangular_object(data: object) -> np.ndarray:
@@ -54,10 +60,23 @@ def _as_rectangular_object(data: object) -> np.ndarray:
     except ValueError:
         matrix = padded_rows()
     if matrix.ndim == 1:
-        matrix = padded_rows()
+        # A plain vector of state text is one column, as R reads a character
+        # vector (reviewer item G1-08); other one-dimensional input is rows.
+        matrix = matrix.reshape(-1, 1) if _is_text_vector(matrix) else padded_rows()
     if matrix.ndim != 2:
         raise ValueError("seqdef expects a 2D table of states")
     return matrix
+
+
+def _is_text_vector(values: np.ndarray) -> bool:
+    """Whether every cell is a string or missing (None, NaN), and one is a string."""
+
+    def missing(value: object) -> bool:
+        return value is None or (isinstance(value, float) and value != value)
+
+    return any(isinstance(value, str) for value in values) and all(
+        isinstance(value, str) or missing(value) for value in values
+    )
 
 
 def _selectors(var: Sequence[int | str] | int | str | None) -> list[int | str] | None:
@@ -157,6 +176,21 @@ def _render_seqdef_matrix(matrix: np.ndarray) -> np.ndarray:
     for index, value in np.ndenumerate(matrix):
         rendered[index] = None if _cell_is_na(value) else _r_state_text(value)
     return rendered
+
+
+def _seqdecomp_rows(
+    matrix: np.ndarray, separator: str, data: object, ids: list[object] | None
+) -> tuple[np.ndarray, list[str], list[object] | None]:
+    """Decompress one-column STS input and name its rows as R's ``seqdecomp`` does.
+
+    A matrix without row names gets ``"[1]"``, ``"[2]"``, ... (``seqdecomp.R:23-26``,
+    reached from ``seqdef.R:29, 34``); a data frame or a sequence object keeps its own
+    row names, which traminex holds as its IDs (reviewer item G2-04).
+    """
+    matrix, columns = _decompress_seqdef_sts(matrix, separator=separator)
+    if ids is None and not isinstance(data, (pd.DataFrame, pd.Series, STSList)):
+        ids = [f"[{index}]" for index in range(1, matrix.shape[0] + 1)]
+    return matrix, columns, ids
 
 
 def _decompress_seqdef_sts(
@@ -287,13 +321,7 @@ def _resolved_ids(
         values = list(requested)
     if values is None:
         return None
-    if len(values) != nseq:
-        raise ValueError("invalid 'row.names' length")
-    if any(_cell_is_na(value) for value in values):
-        raise ValueError("missing values in 'row.names' are not allowed")
-    if pd.Index(values).has_duplicates:
-        raise ValueError("duplicate 'row.names' are not allowed")
-    return values
+    return _validate_sequence_ids(values, nseq, name="row.names")
 
 
 def _rename_states(
@@ -420,7 +448,7 @@ def seqdef(
                 elif any(":" in value for value in observed):
                     separator = ":"
         if separator is not None:
-            source, columns = _decompress_seqdef_sts(source, separator=separator)
+            source, columns, inherited_ids = _seqdecomp_rows(source, separator, data, inherited_ids)
             source_marker_masks = None
             code_aware_real_states = None
         raw = _render_seqdef_matrix(source)
@@ -717,7 +745,7 @@ def seqdef(
         internal_labels.append(void_label)
         internal_palette.append(void_color)
 
-    start_value = 1 if start is None else int(start)
+    start_value = 1 if start is None else _integral_argument(start, "start")
     if cnames is not None:
         column_names = [cnames] if isinstance(cnames, str) else cnames
         xtlab = [str(name) for name in column_names]

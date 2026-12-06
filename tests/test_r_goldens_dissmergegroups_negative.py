@@ -57,3 +57,19 @@ def test_a_negative_reference_with_a_positive_merge_merges_as_in_r() -> None:
     assert row["status"] == "returned" and row["empty_merge_seen"] == "FALSE"
     result = tx.dissmergegroups(DISS, _ints(row["input"]))
     np.testing.assert_array_equal(np.asarray(result["group"]), _ints(row["groups"]))
+
+
+def test_asw_keeps_one_person_subtraction_at_large_frequency_weights():
+    points = np.array([0, 1, 2, 3, 7, 10])
+    d = np.abs(points[:, None] - points) / 10
+    g = np.repeat([0, 1], 3)
+    for scale in (1.0, 1e305, 1e308):
+        mass = np.longdouble(scale)
+        scores = []
+        for i, label in enumerate(g):
+            own = g == label
+            within = mass * d[i, own].sum() / (mass * own.sum() - 1)
+            between = d[i, ~own].mean()
+            scores.append((between - within) / max(within, between))
+        actual = tx.dissmergegroups(d, g, weights=[scale] * 6, min_group=2)
+        np.testing.assert_allclose(actual["quality"], float(np.mean(scores)), rtol=1e-13)

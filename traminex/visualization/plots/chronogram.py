@@ -27,6 +27,8 @@ def _chronogram_rows(x: STSList, include_missing: bool) -> tuple[list[str], np.n
 def _cluster_labels(x: STSList, labels) -> np.ndarray:
     """``labels`` as an array of one cluster label per sequence (TX-AUD-20261011-029)."""
     labels = np.asarray(labels)
+    if labels.ndim != 1:  # a 2-D array drew duplicated heat maps (reviewer item G10-14)
+        raise ValueError("labels must be one-dimensional")
     if labels.shape[:1] != (x.nseq,):
         raise ValueError("labels length must equal number of sequences")
     return labels
@@ -112,6 +114,7 @@ def cluster_chronograms(
     # Precompute frequencies per cluster if shared scale
     freq_list: list[tuple[list[str], np.ndarray] | None] = []
     vmax = 0.0
+    case_ids = x.ids
     for lab in uniq:
         rows = np.where(labels == lab)[0]
         if rows.size == 0:
@@ -131,7 +134,7 @@ def cluster_chronograms(
             void_code=x.void_code,
             weights=None if x.weights is None else x.weights[rows],
             start=x.start,
-            ids=None if x.ids is None else [x.ids[int(i)] for i in rows],
+            ids=None if case_ids is None else [case_ids[int(i)] for i in rows],
             missing_color=x.missing_color,
             issues=_remap_issues(x.issues, rows),
         )
@@ -194,7 +197,7 @@ def cluster_chronograms_with_representatives(
 
     ``labels`` holds one label per sequence (else ValueError).
     """
-    from ...cluster import medoid_index
+    from .index import _weighted_medoid
 
     # Both marker representations are equivalent inputs (identity for
     # in-alphabet objects; cycle-9 audit N-04/N-05).
@@ -218,6 +221,7 @@ def cluster_chronograms_with_representatives(
     freq_list: list[tuple[list[str], np.ndarray] | None] = []
     rep_idx = {}
     vmax = 0.0
+    case_ids = x.ids
     for lab in uniq:
         rows = np.where(labels == lab)[0]
         if rows.size == 0:
@@ -237,16 +241,15 @@ def cluster_chronograms_with_representatives(
             void_code=x.void_code,
             weights=None if x.weights is None else x.weights[rows],
             start=x.start,
-            ids=None if x.ids is None else [x.ids[int(i)] for i in rows],
+            ids=None if case_ids is None else [case_ids[int(i)] for i in rows],
             missing_color=x.missing_color,
             issues=_remap_issues(x.issues, rows),
         )
         names, freq = _chronogram_rows(Xc, include_missing)
         freq_list.append((names, freq))
         vmax = max(vmax, float(freq.max()))
-        sub = D[np.ix_(rows, rows)]
-        mlocal = medoid_index(sub)
-        rep_idx[lab] = int(rows[mlocal])
+        # The weighted medoid, as R's disscenter(weights=) (TX-INT-20261122-076 c).
+        rep_idx[lab] = int(rows[_weighted_medoid(D, np.asarray(rows), x.weights)])
     vmin = 0.0
     last_im = None
     for idx, lab in enumerate(uniq):

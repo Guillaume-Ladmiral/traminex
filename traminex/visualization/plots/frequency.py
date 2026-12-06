@@ -128,6 +128,7 @@ def seqfrequency_plot(x, top: int | None = 10, *, seaborn: bool = True, figsize=
         ax.set_title("Top sequence frequencies")
         return fig, ax
     ax.barh(tab["sequence"], tab["prop"], color="#1f77b4")
+    ax.invert_yaxis()  # the most frequent on top, as the seaborn branch draws it (G10-13)
     ax.set_xlabel("Proportion")
     ax.set_ylabel("Sequence")
     ax.set_title("Top sequence frequencies")

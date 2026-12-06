@@ -111,6 +111,19 @@ def r_round(value: float, digits: float = 0.0) -> float:
     return sgn * (xu if (du < dd or (math.fmod(i10, 2.0) == 1.0 and du == dd)) else xd)
 
 
+def r_state_argument(value: object) -> str:
+    """A state argument as R's ``%in%`` compares it with an alphabet.
+
+    Text stays as given; a number or logical becomes R's ``as.character`` (1 and
+    1.0 are both "1"), so a digit-text alphabet takes numeric state arguments as
+    R does (TX-INT-20261122-075).
+    """
+    if isinstance(value, str):
+        return value
+    text = r_as_character(value)
+    return str(value) if text is None else text
+
+
 def r_as_character(value: object) -> str | None:
     """R's ``as.character`` for one cell; ``None`` stands for R's ``NA``."""
     if value is None:

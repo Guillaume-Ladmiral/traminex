@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Dict, Literal, Optional, cast
 
 import numpy as np
 import pandas as pd
 from scipy import linalg, stats
+from scipy.special import betaln
 
 from ._categorical_order import r_order_keys
 from ._rformat import r_number_text
-from .diss import disscenter
-from .sequences import STSList, _remap_issues
+from ._rsum import r_sum
+from .diss import _weighted_inertia_contrib, disscenter
+from .sequences import STSList, _remap_issues, _selected_sequence_ids, _weight_sum_dtype
 
 
 @dataclass(frozen=True)
@@ -24,6 +28,16 @@ class _BoundaryRecord:
     source_weight: float
     group: int
     assigned_weight: float
+
+
+def _power_distances(distances: np.ndarray, exponent: float) -> np.ndarray:
+    """Keep the ordinary powered costs, widening where binary64 loses range."""
+    magnitudes = np.abs(distances)
+    nonzero = magnitudes > 0
+    powers = np.frexp(magnitudes[nonzero])[1]
+    if np.any(np.abs(powers * exponent) >= 1000):
+        distances = distances.astype(np.longdouble)
+    return distances**exponent
 
 
 def _medoid_index(
@@ -38,11 +52,16 @@ def _medoid_index(
     so R's ties are exact ties and its first minimum is the exact first minimum
     (``disscenter.R:90-104``); no tolerance is needed (TX-AUD-20261011-023).
     """
-    center_distances = np.asarray(
-        disscenter(matrix, weights=weights, squared=squared),
-        dtype=float,
-    )
-    minimum = float(np.min(center_distances))
+    powered = _power_distances(matrix, 2 if squared else 1)
+    if powered.dtype == np.longdouble:
+        # The common centering constant cannot change the minimizing index.
+        # Retain extended precision through the row reductions and comparison.
+        contributions = _weighted_inertia_contrib(
+            powered, np.arange(len(matrix)), weights.astype(np.longdouble)
+        )
+        return int(np.argmin(contributions))
+    center_distances = disscenter(powered, weights=weights)
+    minimum = np.min(center_distances)
     return int(np.flatnonzero(center_distances == minimum)[0])
 
 
@@ -138,9 +157,14 @@ def _normalize_weights(ncase: int, weights: Optional[np.ndarray]) -> tuple[np.nd
         raise ValueError("weights must contain one value for each case")
     if not np.all(np.isfinite(resolved)) or np.any(resolved < 0):
         raise ValueError("weights must be finite and non-negative")
-    total = float(np.sum(resolved))
+    total = r_sum(resolved)  # R's long-double sum() (TX-INT-20261122-022)
     if total <= 0:
         raise ValueError("weights must have a positive sum")
+    # RF uses relative case weights standardized to sum to ncase. Keep the
+    # numerator and denominator representable until the normalization is done.
+    if _weight_sum_dtype(resolved, ncase) == np.longdouble:
+        extended = resolved.astype(np.longdouble)
+        return np.asarray(ncase * extended / extended.sum(), dtype=float), True
     return ncase * resolved / total, True
 
 
@@ -158,7 +182,13 @@ def _resolve_axis(
     if isinstance(sortv, str):
         if sortv != "mds":
             raise ValueError('the only scalar string allowed for sortv is "mds"')
-        powered = matrix ** (2 if squared else 1)
+        # LAPACK takes a double Gram matrix. Remove a common binary scale
+        # before either power, since the ordering is unchanged by that scale.
+        power = int(np.frexp(np.max(np.abs(matrix)))[1])
+        mds_power = 2 if squared else 1
+        if abs(power) * mds_power >= 450:
+            matrix = np.ldexp(matrix, -power)
+        powered = matrix**mds_power
         if weighted:
             return _weighted_cmdscale_1d(powered, weights)
         return _cmdscale_1d(powered)
@@ -193,8 +223,9 @@ def _proportional_records(
 ) -> list[_BoundaryRecord]:
     """Allocate sorted weighted intervals to equal groups, retaining boundary zeros."""
     sorted_weights = weights[sortorder]
-    cumulative = np.cumsum(sorted_weights)
-    group_size = float(np.sum(weights)) / k
+    # R's cumsum() and sum() accumulate in a long double (dissrf.R:47, 95; TX-INT-20261122-022).
+    cumulative = np.cumsum(sorted_weights, dtype=np.longdouble).astype(float)
+    group_size = r_sum(weights) / k
     starts = np.zeros(k, dtype=int)
     ends = np.zeros(k, dtype=int)
     first_weights = np.zeros(k, dtype=float)
@@ -221,7 +252,7 @@ def _proportional_records(
         else:
             carried_weight = float(sorted_weights[boundary_position])
         if ends[group] > starts[group] + 1:
-            assigned_before_last = float(np.sum(sorted_weights[starts[group] + 1 : ends[group]]))
+            assigned_before_last = r_sum(sorted_weights[starts[group] + 1 : ends[group]])
         else:
             assigned_before_last = 0.0
         if ends[group] > starts[group]:
@@ -256,12 +287,12 @@ def _group_summaries(
     *,
     squared: bool,
     exponent: float,
-) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray], list[np.ndarray], float]:
+) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray], list[np.ndarray], np.ndarray]:
     medoids = np.empty(k, dtype=int)
     index_list: list[np.ndarray] = []
     weights_list: list[np.ndarray] = []
     dist_list: list[np.ndarray] = []
-    residual = 0.0
+    group_residuals: list[np.ndarray] = []
 
     for group in range(k):
         selected = [record for record in records if record.group == group]
@@ -280,28 +311,68 @@ def _group_summaries(
         index_list.append(indexes)
         weights_list.append(group_weights)
         dist_list.append(distances)
-        residual += float(np.sum(group_weights * distances**exponent))
+        group_residuals.append(group_weights * _power_distances(distances, exponent))
 
-    return medoids, index_list, weights_list, dist_list, residual
+    return medoids, index_list, weights_list, dist_list, np.concatenate(group_residuals)
+
+
+def _quality_ratios(
+    total_costs: np.ndarray, within_costs: np.ndarray, k: int, weight_sum: float
+) -> tuple[float, np.longdouble]:
+    """Compute explained fraction and F from the two sets of medoid costs."""
+    total = total_costs.sum(dtype=np.longdouble)
+    within = within_costs.sum(dtype=np.longdouble)
+    gain = total - within
+    if abs(gain) < 0.5 * total and np.isfinite(total):
+        # Sum the signed costs together to retain gains below an ulp of
+        # either separately rounded sum.
+        signed = np.concatenate((total_costs, -within_costs))
+        if signed.dtype == np.longdouble or total >= np.finfo(float).max:
+            # fsum casts its inputs to binary64. Keep all represented bits
+            # when opposite, extended-range costs largely cancel.
+            exact = sum(Fraction(*value.as_integer_ratio()) for value in signed)
+            gain = np.longdouble(exact.numerator) / np.longdouble(exact.denominator)
+        else:
+            gain = math.fsum(signed)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r_squared = float(np.divide(gain, total))
+        f_statistic = np.divide(np.divide(gain, k - 1), within / (weight_sum - k))
+    return r_squared, f_statistic
+
+
+def _f_tail(statistic: np.longdouble, numerator_df: int, denominator_df: float) -> float:
+    if np.isfinite(statistic) and statistic > 1e150:
+        # The survival probability is I_x(a, b). At this tiny x, the leading
+        # term x**a/(a*Beta(a,b)) retains the tail even when F overflows double.
+        a, b = denominator_df / 2, numerator_df / 2
+        log_x = np.log(np.longdouble(denominator_df) / (denominator_df + numerator_df * statistic))
+        return float(np.exp(a * log_x - np.log(a) - betaln(a, b)))
+    p = float(stats.f.sf(float(statistic), numerator_df, denominator_df))
+    if p > 0.5:
+        # The SF implementation can lose a small F in its beta argument.
+        p = 1 - float(stats.f.cdf(float(statistic), numerator_df, denominator_df))
+    return p
 
 
 def _fit_statistics(
     matrix: np.ndarray,
     medoid: int,
-    residual: float,
+    residual: float | np.ndarray,
     *,
     exponent: float,
     k: int,
     weight_sum: float,
+    weights: Optional[np.ndarray] = None,
 ) -> tuple[float, float, float]:
-    denominator = float(np.sum(matrix[:, medoid] ** exponent))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        r_squared = float(1.0 - np.divide(residual, denominator))
-        explained = np.divide(r_squared, k - 1)
-        unexplained = np.divide(1.0 - r_squared, weight_sum - k)
-        f_statistic = float(np.divide(explained, unexplained))
+    # The total is weighted like the residual: R divides a weighted residual by the
+    # unweighted sum(gmedoid.dist^pow) (dissrf.R:59, 167), so a weighted fit whose groups
+    # explain nothing reported R2 0.994 (TX-INT-20261122-023). Unweighted fits use weights 1.
+    distances = _power_distances(matrix[:, medoid], exponent)
+    total_costs = distances if weights is None else weights * distances
+    within_costs = np.atleast_1d(residual)
+    r_squared, f_statistic = _quality_ratios(total_costs, within_costs, k, weight_sum)
     if k > 1 and weight_sum > k:
-        p_value = float(1.0 - stats.f.cdf(f_statistic, k - 1, weight_sum - k))
+        p_value = _f_tail(f_statistic, k - 1, weight_sum - k)
     else:
         # R (dissrf.R:262) warns here instead of silently reporting NA, with msg.warn's text:
         # its parts pasted with spaces after " [!!]", numbers as format() writes them
@@ -312,7 +383,7 @@ def _fit_statistics(
             stacklevel=2,
         )
         p_value = float("nan")
-    return r_squared, f_statistic, p_value
+    return r_squared, float(f_statistic), p_value
 
 
 def dissrf(
@@ -410,6 +481,7 @@ def dissrf(
             exponent=exponent,
             k=k,
             weight_sum=weight_sum,
+            weights=resolved_weights,
         )
         return {
             "medoids": medoids,
@@ -531,7 +603,7 @@ def _medoid_sequence_subset(
         void_code=source.void_code,
         weights=np.asarray(heights, dtype=float).copy(),
         start=source.start,
-        ids=None if source.ids is None else [source.ids[int(index)] for index in rows],
+        ids=_selected_sequence_ids(source.ids, rows),
         missing_color=source.missing_color,
         issues=_remap_issues(source.issues, rows),
     )

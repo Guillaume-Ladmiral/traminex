@@ -2,7 +2,7 @@
 
 Python package for sequence analysis, inspired by TraMineR and TraMineRextras.
 
-Current package version: `0.2.3`.
+Current package version: `0.3.0`.
 
 > **Project family.** traminex is the **foundation** of a four-project family.
 > `pyweightedcluster` owns sequence clustering, `py_seqplot` owns the dedicated
@@ -16,23 +16,25 @@ Current package version: `0.2.3`.
 
 traminex is not on PyPI. Each release is published on the project's GitHub
 [releases page](https://github.com/Guillaume-Ladmiral/traminex/releases), with
-its packages and a `SHA256SUMS` file. Python 3.11 or 3.12 is required. Install
+its packages and a `SHA256SUMS` file. traminex is tested with Python 3.11 and 3.12;
+its metadata accepts Python 3.11 or later (`requires-python = ">=3.11"`), so a newer
+Python installs it but is untested. Install
 the pure-Python wheel of the current release; pip takes NumPy, pandas and SciPy
 from PyPI:
 
 ```bash
-python -m pip install https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.2.3/traminex-0.2.3-py3-none-any.whl
+python -m pip install https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.3.0/traminex-0.3.0-py3-none-any.whl
 ```
 
 To add an optional profile (`plot`, `perf`, `extras` or `tree`, described in the
 next section), put its name before the address:
 
 ```bash
-python -m pip install "traminex[plot] @ https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.2.3/traminex-0.2.3-py3-none-any.whl"
+python -m pip install "traminex[plot] @ https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.3.0/traminex-0.3.0-py3-none-any.whl"
 ```
 
 On Linux x86-64 with CPython 3.12 you can install the compiled wheel instead,
-`traminex-0.2.3-cp312-cp312-linux_x86_64.whl` from the same release; it adds the
+`traminex-0.3.0-cp312-cp312-linux_x86_64.whl` from the same release; it adds the
 optional pybind11/OpenMP distance backend (see "Packaging and optional compiled
 kernels" below). Both wheels need the ICU library, and tree plots need GraphViz;
 pip cannot install either, and the next section says how to get them. To check
@@ -42,11 +44,19 @@ the files you downloaded, save `SHA256SUMS` from the release beside them and run
 ## Install (development)
 
 Development targets Ubuntu 24.04 and supports Python 3.11 and 3.12. Use the
-family-standard Python 3.12 miniforge environment:
+family-standard Python 3.12 miniforge base through a private environment:
 
 ```bash
-~/miniforge3/envs/datasci/bin/python -m pip install -e '.[plot,perf,extras,tree,dev]'
+export PYTHONNOUSERSITE=1
+TRAMINEX_DEV_ENV=$HOME/.local/share/traminex-dev/venv
+~/miniforge3/envs/datasci/bin/python -m venv --system-site-packages "$TRAMINEX_DEV_ENV"
+"$TRAMINEX_DEV_ENV/bin/python" -m pip install --no-deps --no-build-isolation -e .
+"$TRAMINEX_DEV_ENV/bin/python" -m pip install tokenize_rt==6.2.0
 ```
+
+The private environment reuses available base libraries without changing the
+shared base. See [developer notes](docs/DEV_BUILD.md) for missing prerequisites,
+isolated worktrees, build profiles and explicit `PYTHON=` gate commands.
 
 The core install needs only NumPy, pandas, and SciPy. Optional profiles are
 `perf` (Numba), `plot` (matplotlib/seaborn), and `extras` (scikit-learn).
@@ -68,10 +78,13 @@ given and two or more states are not numbers (`seqdef`, `seqformat`,
 `seqdiff`, `seqtab`, `seqtabstocc` and `rowmode`; group
 levels in `seqimplic` and `seqsurv` (so also `seqsplot` and `seqsurvplot`);
 tied events and person ids in `FCE_to_TSE`, `TSE_to_STS` (event mode) and
-`toPersonPeriod`; the combined alphabet of `seqMD`; a text `sortv` in
+`toPersonPeriod`; the combined alphabet of `seqMD`; the transition order of
+`seqdist` with `method="OMstran"` on a sequence object; a text `sortv` in
 `sequence_index_plot`, `seqplotMD`, `dissrf` and `seqrf`; text group levels in the grouped plots
 `seqHtplot`, `seqedplot`, `seqplot_tentrop` and `seqplot` (and its per-type plots)
-with `group`; event labels in `seqecreate` (and so the tie order of `seqefsub`); the rule text of `seqerules` with `sortv="rule"`; text group levels in `dissassoc`, `dissvar_grp`,
+with `group`; event labels in `seqecreate` (and so the tie order of `seqefsub`) and in the event
+helpers `frequent_events`, `frequent_event_pairs`, `frequent_event_pairs_timegap`, `frequent_ngrams`,
+`events_transition_matrix` and `events_transition_degrees`; the rule text of `seqerules` with `sortv="rule"`; text group levels in `dissassoc`, `dissvar_grp`,
 `disscenter`, `disstree`/`seqtree`, `seqrep_grp`, `dissmergegroups`,
 `seqecmpgroup`, `group_p`, `seqsammeha` and the comparison functions
 `dissCompare`, `seqCompare`, `seqLRT` and `seqBIC` -- traminex uses ICU's root
@@ -89,7 +102,8 @@ sudo apt install libicu74     # Ubuntu 24.04
 The order is ICU's root collation of the ICU that is loaded:
 `ctypes.util.find_library("icui18n")` can find a conda environment's own ICU
 (the `datasci` interpreter finds that environment's ICU 78) or the system's (ICU
-74 on Ubuntu 24.04). R orders with the ICU it was built against (R 4.6.2 on
+74 on Ubuntu 24.04); the private development environment of `docs/DEV_BUILD.md`, which
+the maintained gates use, loads the system's ICU 74. R orders with the ICU it was built against (R 4.6.2 on
 Ubuntu 24.04: ICU 74.2). ICU versions change over time, in R and in Python
 environments alike, and a few characters order differently between major
 versions -- `₨ ₧` under ICU 74 and in R 4.6.2 on Ubuntu 24.04, `₧ ₨` under ICU

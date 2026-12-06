@@ -480,8 +480,8 @@ def test_stslist_copy_preserves_all_metadata_with_isolation():
     copied.labels[0] = "changed"  # type: ignore[index]
     copied.cpal[0] = "changed"  # type: ignore[index]
     copied.xtlab[0] = "changed"  # type: ignore[index]
-    copied.weights[0] = 99  # type: ignore[index]
-    copied.ids[0] = "changed"  # type: ignore[index]
+    copied.weights = np.concatenate(([99.0], copied.weights[1:]))  # type: ignore[index]
+    copied.ids = ["changed", *copied.ids[1:]]  # type: ignore[index]
     copied.issues["truncated"][0] = 2  # type: ignore[index]
     assert original.data[0, 0] == 0
     assert original.alphabet[0] == "A"

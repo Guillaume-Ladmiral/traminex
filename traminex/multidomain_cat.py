@@ -27,7 +27,7 @@ class _ChannelDecoder:
     labels: tuple[str, ...]
     kinds: tuple[str, ...]
     cost_states: tuple[str, ...]
-    state_lookup: dict[str, int]
+    cost_indices: tuple[int, ...]
     has_missing: bool
 
 
@@ -35,10 +35,10 @@ class _ChannelDecoder:
 class _CombinedRegistry:
     sequence: STSList
     alphabet: tuple[str, ...]
-    components: tuple[tuple[str, ...], ...]
+    cost_indices: tuple[tuple[int, ...], ...]
 
 
-def _channel_decoder(channel: STSList) -> _ChannelDecoder:
+def _channel_decoder(channel: STSList, ch_sep: str) -> _ChannelDecoder:
     labels: list[str] = []
     kinds: list[str] = []
     real_states: list[str] = []
@@ -58,11 +58,23 @@ def _channel_decoder(channel: STSList) -> _ChannelDecoder:
 
     has_missing = bool(channel.nr_code is not None and np.any(channel.data == int(channel.nr_code)))
     cost_states = real_states + ([str(channel.nr)] if has_missing else [])
+    symbols = set(cost_states) | {str(channel.nr)}  # seqMD.R:57 excludes void.
+    if any(ch_sep in symbol for symbol in symbols):
+        raise ValueError("[!] ch_sep symbol occurs in alphabet of at least one channel")
+    state_lookup = {state: i for i, state in enumerate(real_states)}
+    cost_indices = tuple(
+        (
+            state_lookup[label]
+            if kind == "state"
+            else len(real_states) if kind == "missing" else len(cost_states)
+        )
+        for label, kind in zip(labels, kinds)
+    )
     return _ChannelDecoder(
         labels=tuple(labels),
         kinds=tuple(kinds),
         cost_states=tuple(cost_states),
-        state_lookup={state: index for index, state in enumerate(cost_states)},
+        cost_indices=cost_indices,
         has_missing=has_missing,
     )
 
@@ -82,12 +94,14 @@ def _combined_registry(
 ) -> _CombinedRegistry:
     ncase = channels[0].nseq
     width = max(channel.seqlen for channel in channels)
-    tuples = np.empty((ncase, width), dtype=object)
+    component_by_label: dict[str, tuple[str, ...]] = {}
+    codes_by_label: dict[str, set[tuple[int, ...]]] = {}
     labels = np.empty((ncase, width), dtype=object)
 
     for row in range(ncase):
         for time in range(width):
             components: list[str] = []
+            indices: list[int] = []
             all_void = True
             for channel, decoder in zip(channels, decoders):
                 if time >= channel.seqlen:
@@ -96,32 +110,59 @@ def _combined_registry(
                     # channel's own columns (audit S2-11).
                     component = str(channel.void)
                     kind = "void"
+                    cost_index = len(decoder.cost_states)
                 else:
                     code = int(channel.data[row, time])
                     if code < 0 or code >= len(decoder.labels):
                         raise ValueError("channel contains a state code outside its alphabet")
                     component = decoder.labels[code]
                     kind = decoder.kinds[code]
+                    cost_index = decoder.cost_indices[code]
                     if fill_with_miss and decoder.has_missing and kind == "void":
                         component = str(channel.nr)
                         kind = "missing"
+                        cost_index = len(decoder.cost_states) - 1
                 all_void = all_void and kind == "void"
                 components.append(component)
+                indices.append(cost_index)
             if all_void:
-                tuples[row, time] = None
                 labels[row, time] = None
             else:
                 key = tuple(components)
-                tuples[row, time] = key
-                labels[row, time] = ch_sep.join(key)
+                label = ch_sep.join(key)
+                previous = component_by_label.setdefault(label, key)
+                if previous != key:
+                    raise ValueError(
+                        f"ambiguous combined state {label!r} for {previous!r} and {key!r}; "
+                        "choose a different ch_sep"
+                    )
+                cost_key = tuple(indices)
+                codes_by_label.setdefault(label, set()).add(cost_key)
+                labels[row, time] = (label, cost_key)
+
+    # Keep the ordinary spelling for the first (real-state) combination.
+    # Reserve every original label before naming variants, so a user-supplied
+    # label resembling a generated name is safe in either case order.
+    names = {}
+    indices_by_name = {}
+    suffix = 0
+    for label in sorted(codes_by_label):
+        for variant, cost_key in enumerate(sorted(codes_by_label[label])):
+            name = label
+            if variant:
+                while name in codes_by_label or name in indices_by_name:
+                    suffix += 1
+                    name = f"{label}<CAT:{suffix}>"
+            names[label, cost_key] = name
+            indices_by_name[name] = cost_key
+    for position, key_or_void in np.ndenumerate(labels):
+        if key_or_void is not None:
+            labels[position] = names[key_or_void]
 
     # seqMD.R:197 takes seqdef's default alphabet: seqstatl's order, numbers by
     # value when every combined label is an R number (ch_sep "."), R's collation
     # otherwise (audit S2-08; TX-AUD-20261019-038).
-    observed = r_seqstatl_order(sorted({str(value) for value in labels.flat if value is not None}))
-    component_by_label = {
-        ch_sep.join(value): value for value in tuples.flat if isinstance(value, tuple)
-    }
+    observed = r_seqstatl_order(sorted(indices_by_name))
     longest = max(channels, key=lambda channel: channel.seqlen)
     combined = seqdef(
         labels,
@@ -136,7 +177,7 @@ def _combined_registry(
     return _CombinedRegistry(
         sequence=combined,
         alphabet=tuple(observed),
-        components=tuple(component_by_label[label] for label in observed),
+        cost_indices=tuple(indices_by_name[label] for label in observed),
     )
 
 
@@ -249,22 +290,18 @@ def _cat_costs(
     # match() NA: every cost pairing that state with another is NA, while its
     # diagonal keeps R's initial 0 (seqMD.R:289-335; audit S2-19). The
     # position one past each channel's cost states holds that NaN.
-    indexes = np.empty((len(registry.alphabet), len(decoders)), dtype=int)
-    for state, components in enumerate(registry.components):
-        for channel, component in enumerate(components):
-            lookup = decoders[channel].state_lookup
-            indexes[state, channel] = lookup.get(component, len(lookup))
-    undefined = np.zeros(len(registry.alphabet), dtype=bool)
-    for channel, decoder in enumerate(decoders):
-        undefined |= indexes[:, channel] == len(decoder.state_lookup)
+    indexes = np.asarray(registry.cost_indices, dtype=int).reshape(-1, len(decoders))
+    undefined = np.any(indexes == [len(decoder.cost_states) for decoder in decoders], axis=1)
 
+    dtype = np.longdouble if link == "mean" else np.float64
+    masses = channel_weights.astype(dtype, copy=False)
     ncombined = len(registry.alphabet)
     if time_varying:
         width = registry.sequence.seqlen
-        combined_sm = np.zeros((ncombined, ncombined, width), dtype=float)
+        combined_sm = np.zeros((ncombined, ncombined, width), dtype=dtype)
     else:
-        combined_sm = np.zeros((ncombined, ncombined), dtype=float)
-    for channel, (matrix, weight) in enumerate(zip(channel_costs, channel_weights)):
+        combined_sm = np.zeros((ncombined, ncombined), dtype=dtype)
+    for channel, (matrix, weight) in enumerate(zip(channel_costs, masses)):
         size = matrix.shape[0]
         padded = np.full((size + 1, size + 1, *matrix.shape[2:]), np.nan, dtype=float)
         padded[:size, :size] = matrix
@@ -273,7 +310,7 @@ def _cat_costs(
             contribution = padded[state_indexes[:, None], state_indexes[None, :], :]
         else:
             contribution = padded[np.ix_(state_indexes, state_indexes)]
-        combined_sm += float(weight) * contribution
+        combined_sm += np.multiply(contribution, weight, dtype=dtype)
     # seqMD.R:307-316 computes the cost of each pair i < j once and mirrors it,
     # so an asymmetric channel matrix still gives symmetric CAT costs (audit
     # S10-13). The same holds at every time position.
@@ -287,8 +324,8 @@ def _cat_costs(
         if time_varying:
             combined_indel = None
         else:
-            combined_indel = np.zeros(ncombined, dtype=float)
-            for channel, (value, weight) in enumerate(zip(channel_indels, channel_weights)):
+            combined_indel = np.zeros(ncombined, dtype=dtype)
+            for channel, (value, weight) in enumerate(zip(channel_indels, masses)):
                 resolved = (
                     np.full(
                         len(decoders[channel].cost_states),
@@ -299,25 +336,24 @@ def _cat_costs(
                     else np.asarray(value, dtype=float)
                 )
                 resolved = np.append(resolved, np.nan)
-                combined_indel += float(weight) * resolved[indexes[:, channel]]
+                combined_indel += np.multiply(resolved[indexes[:, channel]], weight, dtype=dtype)
     else:
-        combined_indel = float(
-            sum(
-                float(weight) * float(value)
-                for value, weight in zip(channel_indels, channel_weights)
-            )
-        )
+        combined_indel = sum(weight * float(value) for value, weight in zip(channel_indels, masses))
 
     if link == "mean":
-        divisor = float(np.sum(channel_weights))
+        divisor = masses.sum()
         if divisor == 0:
             raise ValueError("channel weights must have a non-zero sum for link='mean'")
         combined_sm /= divisor
         if combined_indel is not None:
             combined_indel = combined_indel / divisor
     return {
-        "sm": combined_sm,
-        "indel": combined_indel,
+        "sm": np.asarray(combined_sm, dtype=float),
+        "indel": (
+            combined_indel.astype(float)
+            if isinstance(combined_indel, np.ndarray)
+            else float(combined_indel) if combined_indel is not None else None
+        ),
         "alphabet": list(registry.alphabet),
         "cweight": channel_weights.copy(),
     }
@@ -351,6 +387,8 @@ def seqMD(
     orders the rows and columns of ``what="cost"``. A channel shorter than the
     longest is padded with void; ``fill_with_miss`` turns a channel's own void
     cells into its nonresponse marker but not that padding, as in R.
+    If distinct observed component tuples produce the same label, choose another
+    ``ch_sep``. R silently merges those tuples, losing their distance.
     With ``what="cost"`` or ``"diss"``, a channel declared
     ``with_missing=False`` that has missing values is refused, as in R;
     ``what="MDseq"`` only warns.
@@ -408,11 +446,7 @@ def seqMD(
     ncase = channel_list[0].nseq
     if any(channel.nseq != ncase for channel in channel_list):
         raise ValueError("[!] sequence objects have different numbers of rows")
-    decoders = [_channel_decoder(channel) for channel in channel_list]
-    for channel, decoder in zip(channel_list, decoders):
-        symbols = set(decoder.labels) | {str(channel.nr), str(channel.void)}
-        if any(ch_sep in symbol for symbol in symbols):
-            raise ValueError("[!] ch_sep symbol occurs in alphabet of at least one channel")
+    decoders = [_channel_decoder(channel, ch_sep) for channel in channel_list]
     declared_missing = _resolve_missing_declarations(with_missing, decoders)
 
     lengths = np.vstack([_effective_lengths(channel) for channel in channel_list])

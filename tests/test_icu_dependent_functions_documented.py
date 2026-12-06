@@ -37,6 +37,7 @@ HELPERS = {
 PRIVATE_ENTRY = {
     "_combined_registry": "seqMD",
     "_ordinary_group": "seqdiff",
+    "_event_transition_counts": "events_transition_matrix",
     "_seqimplic_levels": "seqimplic",
     "_seqsurv_factor": "seqsurv",
     "_rowmode_scalar": "rowmode",
@@ -60,6 +61,9 @@ PRIVATE_ENTRY = {
     # seqformat's STS output: states the input does not declare take R's order.
     "_materialize_sts": "seqformat",
     "grouped_transversal_entropy": "seqplot_tentrop",
+    # OMstran's transition alphabet in R's collation of the pasted labels (TX-INT-20261122-013).
+    "_transition_alphabet": "seqdist",
+    "_sort_by_count_then_collation": "frequent_events",
 }
 
 

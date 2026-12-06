@@ -50,3 +50,31 @@ def test_every_box_lies_in_its_band_with_r_s_width(k: int, rf_kwargs: dict) -> N
     for (y0, y1), bottom, top, width in zip(boxes, bottoms, tops, widths, strict=True):
         assert y1 - y0 == pytest.approx(width, abs=1e-12)
         assert bottom - 1e-12 <= y0 and y1 <= top + 1e-12
+
+
+@pytest.mark.parametrize(
+    "weights", [[2, 2, 1], [1e308, 1e308, 5e307], np.nextafter(0.0, 1.0) * np.array([2, 2, 1])]
+)
+def test_rf_artist_hinges_preserve_relative_weight_scale(weights):
+    x = tx.seqdef([list("AA"), list("AB"), list("BB")])
+    distances = np.asarray(tx.seqdist(x, method="HAM"))
+    rf = tx.seqrf(x, distances, k=1)
+    rf["rf"]["dist_list"] = [np.array([0.0, 4.0, 9.0])]
+    rf["rf"]["weights_list"] = [np.asarray(weights)]
+    fig, (_, right) = tx.seqrfplot(x, distances, rf=rf)
+    try:
+        (box,) = [p for p in right.patches if isinstance(p, mpatches.PathPatch)]
+        bounds = box.get_path().get_extents()
+        # At cumulative weights (2, 4, 5), cutpoints 1.25, 2.5, 3.75
+        # hit value 0, value 4, and value 4 respectively.
+        np.testing.assert_equal([bounds.x0, bounds.x1], [0.0, 4.0])
+        (median,) = [
+            line
+            for line in right.lines
+            if line.get_label() == "_nolegend_"
+            and np.array_equal(line.get_xdata(), [4.0, 4.0])
+            and np.ptp(line.get_ydata()) == pytest.approx(bounds.height)
+        ]
+        assert np.all(np.asarray(median.get_xdata()) == 4.0)
+    finally:
+        plt.close(fig)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import warnings
+from functools import wraps
 from math import isqrt
 from numbers import Integral
 from typing import Any, Optional
@@ -11,6 +12,7 @@ import pandas as pd
 
 from .._deprecated import _caller_stacklevel
 from ..sequences import STSList, _real_state_codes, _validate_sequence_weights
+from . import _omstran
 from . import python_kernels as _py
 from ._normalization import _NORM_ALIASES, _maxscost, normalize_value, resolve_norm_code
 from ._validation import (
@@ -444,10 +446,22 @@ def _pairwise_void_delete(seqmat: np.ndarray, void: int, method: str, **kwargs) 
 
 
 def _has_asymmetric_costs(subm: Any) -> bool:
-    """Whether ``subm`` is a substitution-cost array whose direction shows."""
+    """Whether exact costs can change a cross pair when its order is reversed.
+
+    R's warning tolerance is not an equivalence relation for numerical work.
+    Malformed shapes remain the cost validator's responsibility.
+    """
     if subm is None or isinstance(subm, str) or np.ndim(subm) < 2:
         return False
-    return bool(_py._cost_array_is_asymmetric(np.asarray(subm, dtype=float)))
+    costs = np.asarray(subm, dtype=float)
+    if costs.shape[-1] != costs.shape[-2]:
+        return False
+    return not np.array_equal(costs, np.swapaxes(costs, -1, -2), equal_nan=True)
+
+
+def _cross_costs_are_directional(options: dict) -> bool:
+    """Check every cost channel before sharing a symmetric deduplicated triangle."""
+    return any(_has_asymmetric_costs(options.get(name)) for name in ("subm", "subm_by_pos", "prox"))
 
 
 def _configuration_is_dataset_fitted(method: str, kwargs: dict) -> bool:
@@ -846,7 +860,9 @@ def pairwise_between_sets(
 
     Notes
     -----
-    Equal-width dense matrices use the compiled stacked-data fast path.  When
+    Equal-width dense OM (scalar indel, scalar/static costs), LCS and explicit
+    HAM/DHD costs use direct rectangular storage when no actual void cells occur. Other
+    dense configurations retain the masked square fallback. When
     either set contains variable-length rows, the structural ``void`` symbol is
     removed (when supplied) and the R-facing row engine computes the
     cross-block.  Cell ``(a, b)`` is the distance with ``A``'s row first, as
@@ -871,6 +887,25 @@ def pairwise_between_sets(
             "seqdist(x, ..., refseq=[a, b]) for the R-facing route."
         )
 
+    def fallback_cross_block(rows, split, compute):
+        # The row engine indexes its pair filter in the space it actually
+        # receives. Carry each side's original positions into that codebook.
+        inverse = np.arange(len(rows))
+        if (
+            deduplicate
+            and not _deduplication_changes_dataset_fit(method, options)
+            and not _cross_costs_are_directional(options)
+        ):
+            groups, first = _py._stable_groups(rows)
+            if len(first) < len(rows):
+                for index, members in enumerate(groups):
+                    inverse[members] = index
+                rows = rows[first] if isinstance(rows, np.ndarray) else [rows[i] for i in first]
+        left, right = inverse[:split], inverse[split:]
+        with _py._only_pairs(len(rows), left, right):
+            distances = compute(rows)
+        return distances[np.ix_(left, right)]
+
     def dense_matrix(value):
         try:
             array = np.asarray(value)
@@ -885,21 +920,23 @@ def pairwise_between_sets(
         # otherwise change their acceptance). Narrow only after range checks.
         _py._validate_dense_sequence_matrix(dense_a)
         _py._validate_dense_sequence_matrix(dense_b)
+        from ._rectangular import dense_between
+
+        rectangular = dense_between(
+            dense_a.astype(np.int32, copy=False),
+            dense_b.astype(np.int32, copy=False),
+            method,
+            options,
+            deduplicate=deduplicate,
+        )
+        if rectangular is not None:
+            return rectangular
         combined = np.vstack([dense_a.astype(np.int32), dense_b.astype(np.int32)])
-        nA = dense_a.shape[0]
-        # Only the pairs (a, b), a from A first, are evaluated: with asymmetric costs that
-        # is R's d(set-1 element, set-2 element), also when B repeats a row of A, and the
-        # deduplicated square matrix would take the first occurrence's direction instead
-        # (TX-AUD-20261019-009).
-        with _py._only_pairs(combined.shape[0], range(nA), range(nA, combined.shape[0])):
-            Dfull = pairwise(
-                combined,
-                method=method,
-                deduplicate=deduplicate and not _has_asymmetric_costs(options.get("subm")),
-                condensed=False,
-                **options,
-            )
-        return Dfull[:nA, nA:]
+        return fallback_cross_block(
+            combined,
+            len(dense_a),
+            lambda rows: pairwise(rows, method=method, deduplicate=False, **options),
+        )
 
     void = options.pop("void", None)
     n_states = options.pop("_n_states", None)
@@ -927,50 +964,13 @@ def pairwise_between_sets(
 
     rows_a = canonical_rows(A, "A")
     rows_b = canonical_rows(B, "B")
-    rows = rows_a + rows_b
-
-    # Dataset-derived methods must see every original row (or aggregated
-    # weights), so keep their preprocessing untouched.  For pair-local
-    # methods, deduplicate canonical rows exactly as the dense dispatcher does
-    # and expand the cross-block afterward.
-    if (
-        deduplicate
-        and not _deduplication_changes_dataset_fit(method, options)
-        and not _has_asymmetric_costs(options.get("subm"))
-    ):
-        unique_rows: list[np.ndarray] = []
-        lookup: dict[tuple[int, ...], int] = {}
-        inverse = np.empty(len(rows), dtype=int)
-        for index, row in enumerate(rows):
-            key = tuple(int(state) for state in row)
-            unique_index = lookup.get(key)
-            if unique_index is None:
-                unique_index = len(unique_rows)
-                lookup[key] = unique_index
-                unique_rows.append(row)
-            inverse[index] = unique_index
-        if len(unique_rows) < len(rows):
-            unique_distances = _low_level_rows(
-                unique_rows,
-                method,
-                options,
-                n_states=n_states,
-                missing_code=missing_code,
-            )
-            Dfull = unique_distances[inverse][:, inverse]
-            nA = len(rows_a)
-            return Dfull[:nA, nA:]
-
-    nA = len(rows_a)
-    with _py._only_pairs(len(rows), range(nA), range(nA, len(rows))):
-        Dfull = _low_level_rows(
-            rows,
-            method,
-            options,
-            n_states=n_states,
-            missing_code=missing_code,
-        )
-    return Dfull[:nA, nA:]
+    return fallback_cross_block(
+        rows_a + rows_b,
+        len(rows_a),
+        lambda rows: _low_level_rows(
+            rows, method, options, n_states=n_states, missing_code=missing_code
+        ),
+    )
 
 
 def _require_transition_rate_data(n_states: int, width: int) -> None:
@@ -1027,6 +1027,176 @@ def _distance_codebook(x: STSList) -> STSList:
     return result
 
 
+def _distance_to_external_reference(
+    seqmat,
+    source_obj,
+    refseq,
+    m,
+    ref_kwargs,
+    *,
+    active_state_count,
+    source_weights,
+    nr_code,
+    with_missing,
+    weighted,
+) -> np.ndarray:
+    """Compare source rows to one STS reference; fit corpus parameters on source weights."""
+    n_rows = len(seqmat)
+    ext_data = _py._validate_dense_sequence_matrix(refseq.data).astype(np.int32, copy=False)
+    if ext_data.ndim != 2 or ext_data.shape[0] != 1:
+        raise ValueError("external refseq must contain exactly one sequence")
+    if source_obj is not None:
+        source_alphabet = getattr(source_obj, "alphabet", None)
+        ref_alphabet = getattr(refseq, "alphabet", None)
+
+        def logical_alphabet(obj, alphabet):
+            return [alphabet[code] for code in _real_state_codes(obj)]
+
+        if (
+            source_alphabet is not None
+            and ref_alphabet is not None
+            and logical_alphabet(source_obj, source_alphabet)
+            != logical_alphabet(refseq, ref_alphabet)
+        ):
+            raise ValueError("external refseq must use the same alphabet")
+        if getattr(source_obj, "nr", None) != getattr(refseq, "nr", None):
+            raise ValueError("external refseq must use the same missing-value symbol")
+    elif getattr(refseq, "alphabet", None) is not None:
+        # A plain array declares no alphabet, so R's identical-alphabet
+        # rule reduces to this: every code the array uses as a state must
+        # be a real state of the reference.  Otherwise one code would
+        # mean a state in the source and nr (or nothing) in the reference.
+        marker_codes = {
+            getattr(refseq, "nr_code", None),
+            getattr(refseq, "void_code", None),
+        }
+        ref_state_codes = {code for code in range(len(refseq.alphabet)) if code not in marker_codes}
+        source_void = ref_kwargs.get("void", None)
+        foreign = sorted(
+            int(code)
+            for code in np.unique(np.asarray(seqmat))
+            if code != source_void and int(code) not in ref_state_codes
+        )
+        if foreign:
+            raise ValueError(
+                "external refseq must use the same alphabet: the sequences use "
+                f"state code(s) {foreign}, which are not states of the reference"
+            )
+    ref_kwargs.pop("_n_states", None)
+    ref_kwargs.pop("_missing_code", None)
+    ref_kwargs.pop("deduplicate", None)
+    ref_kwargs.pop("_no_dedup", None)
+    base_void = ref_kwargs.pop("void", None)
+    ext_void = getattr(refseq, "void_code", None)
+    base_rows = [
+        row[row != base_void] if base_void is not None else row for row in np.asarray(seqmat)
+    ]
+    ext_row = ext_data[0]
+    if ext_void is not None:
+        ext_row = ext_row[ext_row != ext_void]
+    if len(ext_row) > max((len(row) for row in base_rows), default=0):
+        raise ValueError("external refseq cannot be longer than the longest sequence")
+    if m in {"WHAM", "DUR", "JSD_TRANS"}:
+        if (base_void is not None and np.any(seqmat == base_void)) or len(
+            ext_row
+        ) != ext_data.shape[1]:
+            raise NotImplementedError(f"{m} does not accept sequences containing structural void")
+        if ext_data.shape[1] != seqmat.shape[1]:
+            raise ValueError(f"{m} requires source and reference sequences of equal length")
+        _impl_name()  # Honor a requested backend even on the pair-local route.
+        return _py._extension_distances(
+            np.vstack([seqmat, ext_data]), m, ref_kwargs, external_reference=True
+        )
+    combined = base_rows + [ext_row]
+    method_weights = ref_kwargs.get("weights", None)
+    dhd_indels_method = (
+        m == "DHD"
+        and isinstance(ref_kwargs.get("subm", None), str)
+        and ref_kwargs["subm"].upper() in {"INDELS", "INDELSLOG"}
+    )
+    if source_weights is not None:
+        base_weights = (
+            np.asarray(source_weights, dtype=float)
+            if weighted or dhd_indels_method
+            else np.ones(n_rows, dtype=float)
+        )
+    elif method_weights is not None and m in {"CHI2", "OMSTRAN"}:
+        base_weights = np.asarray(method_weights, dtype=float)
+    else:
+        base_weights = np.ones(n_rows, dtype=float)
+    if base_weights.ndim != 1 or base_weights.shape[0] != n_rows:
+        raise ValueError("weights length must equal number of source sequences")
+    combined_weights = np.concatenate([base_weights, np.array([0.0])])
+    ref_nr_code = getattr(refseq, "nr_code", None)
+    combined_nr_code = nr_code if nr_code is not None else ref_nr_code
+    combined_state_count = active_state_count
+    if with_missing and combined_nr_code is not None:
+        combined_state_count = max(
+            0 if combined_state_count is None else combined_state_count,
+            int(combined_nr_code) + 1,
+        )
+    # An explicit substitution matrix was bounded against the source
+    # rows only (``_validate_fixed_substitution_costs`` uses
+    # ``seqmat.max()``), so a reference contributing a higher code --
+    # its missing state -- used to reach the kernel and fail with a bare
+    # ``IndexError`` naming nothing (cycle-10 follow-on T-02). Reuse the
+    # dispatcher's own wording now that the combined width is known.
+    explicit_ref_subm = ref_kwargs.get("subm", None)
+    if explicit_ref_subm is not None and not isinstance(explicit_ref_subm, str):
+        ref_costs = np.asarray(explicit_ref_subm, dtype=float)
+        if ref_costs.ndim == 2:
+            needed = max(
+                (int(row.max()) + 1 for row in combined if row.size),
+                default=0 if combined_state_count is None else combined_state_count,
+            )
+            if ref_costs.shape[0] < needed:
+                raise ValueError(
+                    f"{m} subm must cover every observed state code "
+                    f"(need at least {needed}x{needed})"
+                )
+    # Only the pairs (sequence, reference) are needed, with the sequence
+    # first: R's d(x_i, reference) for asymmetric costs
+    # (TX-REP-20261017-001).
+    with _py._only_pairs(n_rows + 1, range(n_rows), [n_rows]):
+        cross = _py._pairwise_rows(
+            combined,
+            m,
+            ref_kwargs,
+            n_states=combined_state_count,
+            missing_code=(
+                int(combined_nr_code) if with_missing and combined_nr_code is not None else None
+            ),
+            weights=combined_weights,
+            reference_index=n_rows,
+            time_width=int(np.asarray(seqmat).shape[1]),
+        )
+    return cross[:n_rows, n_rows]
+
+
+def _seqdist_state_labels(function):
+    """Give OMstran the state labels of a sequence object (TX-INT-20261122-013).
+
+    R orders OMstran's transition alphabet by the collation of the pasted state labels,
+    and that order decides the direction of an asymmetric cost; codes alone cannot
+    reproduce it. ``seqdist`` therefore exposes the labels of the codes it passes on
+    (``_distance_codebook``'s, real states then the missing marker) for the duration of
+    the call. The low-level ``pairwise`` on bare codes keeps the code order.
+    """
+
+    @wraps(function)
+    def call(x, method: str = "OM", **kwargs):
+        if not (isinstance(x, STSList) and str(method).upper() == "OMSTRAN"):
+            return function(x, method, **kwargs)
+        token = _omstran._STATE_LABELS.set(list(_distance_codebook(x).alphabet))
+        try:
+            return function(x, method, **kwargs)
+        finally:
+            _omstran._STATE_LABELS.reset(token)
+
+    return call
+
+
+@_seqdist_state_labels
 def seqdist(x, method: str = "OM", **kwargs) -> np.ndarray:
     """TraMineR-style distance wrapper for STS objects or raw integer matrices.
 
@@ -1488,15 +1658,14 @@ def seqdist(x, method: str = "OM", **kwargs) -> np.ndarray:
         ):
             raise ValueError(f"{m} substitution costs must be finite")
         if (
-            m != "HAM"
-            and substitution_costs.ndim == 2
+            substitution_costs.ndim == 2
             and source_obj is not None
             and hasattr(source_obj, "alphabet")
         ):
             # checkcost (TraMineR-checkcost.R): one row and column per state of
             # the alphabet, plus nr under with.missing -- exactly (audit S1b-01).
             # A plain matrix declares no alphabet; the kernels require it to cover
-            # the observed codes. R's HAM path never reaches checkcost.
+            # the observed codes. R's HAM stops on another size too (057).
             expected = len(_real_state_codes(source_obj)) + int(with_missing)
             if substitution_costs.shape != (expected, expected):
                 raise ValueError(
@@ -1647,7 +1816,7 @@ def seqdist(x, method: str = "OM", **kwargs) -> np.ndarray:
                     "global_pdotj should be either 'obs' or a vector of proportions "
                     "summing up to 1"
                 )
-            from ..stats_p1 import seqmeant
+            from ..stats_p1 import _mean_state_proportions
 
             # seqmeant's rows follow the whole codebook (real states, then the
             # nr/void markers), but the state space is the alphabet plus nr under
@@ -1668,11 +1837,9 @@ def seqdist(x, method: str = "OM", **kwargs) -> np.ndarray:
             state_space = (
                 active_state_count if active_state_count is not None else len(mean_source.alphabet)
             )
-            # seqmeant spells R's with.missing as include_missing.
-            kwargs["global_pdotj"] = np.asarray(
-                seqmeant(mean_source, weighted=weighted, include_missing=with_missing, prop=True),
-                dtype=float,
-            ).ravel()[:state_space]
+            kwargs["global_pdotj"] = _mean_state_proportions(
+                mean_source, weighted=weighted, include_missing=with_missing
+            )[:state_space]
 
     # ``seqdist`` accepts the full TraMineR normalization vocabulary for the classic
     # OM/LCS/LCP/RLCP family, plus the traminex-friendly aliases ``'length'`` and
@@ -1714,129 +1881,18 @@ def seqdist(x, method: str = "OM", **kwargs) -> np.ndarray:
         n_rows = len(seqmat)
 
         if is_data_wrapper(refseq):
-            ext_data = _py._validate_dense_sequence_matrix(refseq.data).astype(np.int32, copy=False)
-            if ext_data.ndim != 2 or ext_data.shape[0] != 1:
-                raise ValueError("external refseq must contain exactly one sequence")
-            if source_obj is not None:
-                source_alphabet = getattr(source_obj, "alphabet", None)
-                ref_alphabet = getattr(refseq, "alphabet", None)
-
-                def logical_alphabet(obj, alphabet):
-                    return [alphabet[code] for code in _real_state_codes(obj)]
-
-                if (
-                    source_alphabet is not None
-                    and ref_alphabet is not None
-                    and logical_alphabet(source_obj, source_alphabet)
-                    != logical_alphabet(refseq, ref_alphabet)
-                ):
-                    raise ValueError("external refseq must use the same alphabet")
-                if getattr(source_obj, "nr", None) != getattr(refseq, "nr", None):
-                    raise ValueError("external refseq must use the same missing-value symbol")
-            elif getattr(refseq, "alphabet", None) is not None:
-                # A plain array declares no alphabet, so R's identical-alphabet
-                # rule reduces to this: every code the array uses as a state must
-                # be a real state of the reference.  Otherwise one code would
-                # mean a state in the source and nr (or nothing) in the reference.
-                marker_codes = {
-                    getattr(refseq, "nr_code", None),
-                    getattr(refseq, "void_code", None),
-                }
-                ref_state_codes = {
-                    code for code in range(len(refseq.alphabet)) if code not in marker_codes
-                }
-                source_void = ref_kwargs.get("void", None)
-                foreign = sorted(
-                    int(code)
-                    for code in np.unique(np.asarray(seqmat))
-                    if code != source_void and int(code) not in ref_state_codes
-                )
-                if foreign:
-                    raise ValueError(
-                        "external refseq must use the same alphabet: the sequences use "
-                        f"state code(s) {foreign}, which are not states of the reference"
-                    )
-            ref_kwargs.pop("_n_states", None)
-            ref_kwargs.pop("_missing_code", None)
-            ref_kwargs.pop("deduplicate", None)
-            ref_kwargs.pop("_no_dedup", None)
-            base_void = ref_kwargs.pop("void", None)
-            ext_void = getattr(refseq, "void_code", None)
-            base_rows = [
-                row[row != base_void] if base_void is not None else row
-                for row in np.asarray(seqmat)
-            ]
-            ext_row = ext_data[0]
-            if ext_void is not None:
-                ext_row = ext_row[ext_row != ext_void]
-            if len(ext_row) > max((len(row) for row in base_rows), default=0):
-                raise ValueError("external refseq cannot be longer than the longest sequence")
-            combined = base_rows + [ext_row]
-            method_weights = ref_kwargs.get("weights", None)
-            dhd_indels_method = (
-                m == "DHD"
-                and isinstance(ref_kwargs.get("subm", None), str)
-                and ref_kwargs["subm"].upper() in {"INDELS", "INDELSLOG"}
+            return _distance_to_external_reference(
+                seqmat,
+                source_obj,
+                refseq,
+                m,
+                ref_kwargs,
+                active_state_count=active_state_count,
+                source_weights=source_weights,
+                nr_code=nr_code,
+                with_missing=with_missing,
+                weighted=weighted,
             )
-            if source_weights is not None:
-                base_weights = (
-                    np.asarray(source_weights, dtype=float)
-                    if weighted or dhd_indels_method
-                    else np.ones(n_rows, dtype=float)
-                )
-            elif method_weights is not None and m in {"CHI2", "OMSTRAN"}:
-                base_weights = np.asarray(method_weights, dtype=float)
-            else:
-                base_weights = np.ones(n_rows, dtype=float)
-            if base_weights.ndim != 1 or base_weights.shape[0] != n_rows:
-                raise ValueError("weights length must equal number of source sequences")
-            combined_weights = np.concatenate([base_weights, np.array([0.0])])
-            ref_nr_code = getattr(refseq, "nr_code", None)
-            combined_nr_code = nr_code if nr_code is not None else ref_nr_code
-            combined_state_count = active_state_count
-            if with_missing and combined_nr_code is not None:
-                combined_state_count = max(
-                    0 if combined_state_count is None else combined_state_count,
-                    int(combined_nr_code) + 1,
-                )
-            # An explicit substitution matrix was bounded against the source
-            # rows only (``_validate_fixed_substitution_costs`` uses
-            # ``seqmat.max()``), so a reference contributing a higher code --
-            # its missing state -- used to reach the kernel and fail with a bare
-            # ``IndexError`` naming nothing (cycle-10 follow-on T-02). Reuse the
-            # dispatcher's own wording now that the combined width is known.
-            explicit_ref_subm = ref_kwargs.get("subm", None)
-            if explicit_ref_subm is not None and not isinstance(explicit_ref_subm, str):
-                ref_costs = np.asarray(explicit_ref_subm, dtype=float)
-                if ref_costs.ndim == 2:
-                    needed = max(
-                        (int(row.max()) + 1 for row in combined if row.size),
-                        default=0 if combined_state_count is None else combined_state_count,
-                    )
-                    if ref_costs.shape[0] < needed:
-                        raise ValueError(
-                            f"{m} subm must cover every observed state code "
-                            f"(need at least {needed}x{needed})"
-                        )
-            # Only the pairs (sequence, reference) are needed, with the sequence
-            # first: R's d(x_i, reference) for asymmetric costs
-            # (TX-REP-20261017-001).
-            with _py._only_pairs(n_rows + 1, range(n_rows), [n_rows]):
-                cross = _py._pairwise_rows(
-                    combined,
-                    m,
-                    ref_kwargs,
-                    n_states=combined_state_count,
-                    missing_code=(
-                        int(combined_nr_code)
-                        if with_missing and combined_nr_code is not None
-                        else None
-                    ),
-                    weights=combined_weights,
-                    reference_index=n_rows,
-                    time_width=int(np.asarray(seqmat).shape[1]),
-                )
-            return cross[:n_rows, n_rows]
 
         vector_message = (
             "refseq index sets must be two collections of 1-based indices, such as "

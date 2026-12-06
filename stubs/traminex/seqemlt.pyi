@@ -22,6 +22,8 @@ class EMLTResult:
     a: float
     b: float
     weighted: bool
+    @property
+    def fitted_situations(self) -> list[str]: ...
 
 def seqemlt(
     seqdata: STSList, a: float = 1.0, b: float = 1.0, weighted: bool = True

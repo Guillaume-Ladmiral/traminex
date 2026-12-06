@@ -35,6 +35,11 @@ An `STSList` is a categorical state-trajectory matrix:
   void. `missing_color` styles missing values; structural void is never a
   substantive state.
 - `weights`, when present, has length `N`; `ids`, when present, has length `N`.
+  IDs are nonmissing and unique as Python values, as R's `as.character` text and as
+  `str(value)` labels (2026-11-22, TX-INT-20261122-002). Constructor and whole-field
+  assignment copy IDs and preserve their types/order (NumPy scalars become Python
+  scalars); see `API_CONSISTENCY.md` for the deliberate differences from R row names.
+  Consumers must preserve row alignment and use unambiguous join keys.
 - `start`, `xtlab`, `xtstep`, and `tick_last` define the time-axis metadata.
   Derived sequence objects preserve applicable metadata unless their time axis
   necessarily changes.

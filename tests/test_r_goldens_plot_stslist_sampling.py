@@ -278,3 +278,16 @@ def test_oracle_metadata_records_the_two_deliberate_divergences():
     divergence_keys = set(metadata.loc[metadata["section"] == "deliberate_divergence", "key"])
     assert divergence_keys == {"python_sampling_none", "python_random_stream"}
     assert metadata.loc[metadata["key"] == "sort_before_sampling", "value"].item() == "TRUE"
+
+
+def test_weighted_index_sample_preserves_extreme_positive_support():
+    from traminex import seqdef
+
+    rows = [list("AB"), list("BA"), list("AA")]
+    for weights in ([1e308, 1e308, 0], [1e308, np.nextafter(0.0, 1.0), 0]):
+        source = seqdef(rows, weights=weights)
+        selection = series.select_index_rows(
+            source, sampling=2, sample_meth="random", random_state=12
+        )
+        np.testing.assert_array_equal(selection.source_rows, [0, 1])
+        np.testing.assert_array_equal(selection.weights, weights[:2])

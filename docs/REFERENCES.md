@@ -21,7 +21,7 @@ library(TraMineR)
 stopifnot(packageVersion("TraMineR") == "2.2.14")
 base <- "tests/references"
 df <- read.csv(file.path(base, "input_wide.csv"), check.names=FALSE,
-               stringsAsFactors=FALSE)
+               stringsAsFactors=FALSE, colClasses="character", na.strings=character())
 seq <- seqdef(df)
 write_reference <- function(value, name) {
   write.table(value, file.path(base, name), sep=",", row.names=FALSE,
@@ -35,8 +35,7 @@ write_reference(seqsubm(seq, method="TRATE"), "expected_trate_subm.csv")
 write_reference(as.matrix(seqdist(seq[1:2,], method="DHD")), "expected_dhd.csv")
 ```
 
-The TRATE comparison uses the documented low-level symmetric cost extension
-with smoothing 1e-6 and tolerance 1e-6; the R fixture above is unsmoothed. The
+The TRATE comparison uses the full-corpus unsmoothed transition costs on both sides. The
 DHD comparison uses public `seqdist` with R's default transition costs and the
 maintained tolerance 2e-3. The low-level `variant="mean"` frequency extension
 is a different distance and must not be compared with this R default. These
@@ -47,3 +46,14 @@ Run the consumer in the isolated development interpreter:
 ```bash
 TRAMINEX_BINDING=python TRAMINEX_NUMBA=off "$REPAIR_PY" -m pytest -q tests/test_parity_refs.py
 ```
+
+
+## Structural-zero domain association
+
+`domassoc_structural_poisson.csv` records the observed cross-tables for the
+affected November 27 cases and the fitted inference from R's Poisson
+main-effects model. The counts came from the public cross-tables at
+`269b712a3ea37e7153278338fc780fbc09d11506`. The tests verify those counts
+alongside the model outputs. The historical TraMineR fixtures remain in
+`tests/r_goldens/`. Run the adjacent R script with the first six columns of
+the CSV as input and a separate output path to reproduce the inference.

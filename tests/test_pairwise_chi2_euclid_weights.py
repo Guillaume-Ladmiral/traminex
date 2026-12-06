@@ -77,3 +77,20 @@ def test_low_level_euclid_ignores_weights(name: str) -> None:
 def test_low_level_weights_are_validated(method: str, bad: list[float], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         pairwise(CODES, method=method, weights=np.array(bad))
+
+
+@pytest.mark.parametrize("weights", [[1e308, 1e308], [4.0, np.nextafter(0.0, 1.0)]])
+@pytest.mark.parametrize("mass_source", ["interval", "explicit", "obs"])
+def test_chi2_retains_positive_fitted_and_explicit_masses(weights, mass_source):
+    from traminex import seqdef, seqdist
+
+    x = seqdef([list("AA"), list("BB")], weights=weights)
+    options = {
+        "explicit": {"global_pdotj": weights},
+        "interval": {},
+        "obs": {"global_pdotj": "obs"},
+    }[mass_source]
+    masses = np.array(weights, dtype=np.longdouble)
+    expected = float(np.sqrt((masses.sum() / masses).sum()))
+    actual = seqdist(x, method="CHI2", step=2, norm="none", **options)
+    np.testing.assert_allclose(actual, [[0, expected], [expected, 0]], rtol=1e-14)

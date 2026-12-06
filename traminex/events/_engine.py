@@ -31,6 +31,7 @@ non-faithful); this is a BUILD-from-(GPL TraMineR's own C/R) port.
 
 from __future__ import annotations
 
+from fractions import Fraction
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -135,7 +136,7 @@ class _Sequence:
         self.event = None  # type: Optional[_Node]
         self.dictionary = dictionary
         self.obs_time = -1.0
-        self.weight = 1.0
+        self.weight: float | Fraction = 1.0
 
     def is_generic(self) -> bool:
         return self.generic
@@ -650,7 +651,7 @@ class _TreeEventNode:
 
     def __init__(self, t: int, counter: _NodeCounter):
         self.type = int(t)
-        self.support = 0.0
+        self.support = 0
         # The id of the last sequence counted; None, not -1 as in the C++ (an id may
         # be -1: TX-AUD-20261019-006).
         self.lastID: int | None = None
@@ -712,7 +713,7 @@ class _TreeEventNode:
         stack = [self]
         while stack:
             node = stack.pop()
-            node.support = 0.0
+            node.support = 0
             node.lastID = None
             stack.extend(node.child.values())
             stack.extend(node.brother.values())
@@ -838,7 +839,6 @@ def tmrfindsubsequences(
     a_max_end = cst.age_max_end
     c_method = int(count_method)
     max_k_eff = 2**31 - 1 if max_k == -1 else int(max_k)
-    m_support = float(min_support)
 
     root = _PrefixTree()
     ed = seqs[0].dictionary if seqs else []
@@ -849,18 +849,22 @@ def tmrfindsubsequences(
             last_node_count = root.counter.value
             for s in seqs:
                 root.add_sequence(s, cst, k)
-            root.simplify_tree(m_support)
+            root.simplify_tree(min_support)
             if root.counter.value - last_node_count == 0:
                 break
             k += 1
 
         subsequences, supports = root.get_subsequences(ed)
-        counts = [0.0] * len(subsequences)
+        counts: List[float | Fraction] = [0.0] * len(subsequences)
         for j, sub in enumerate(subsequences):
-            c = 0.0
-            sp = 0.0
+            c: float | Fraction = 0
+            sp = 0
             for s in seqs:
-                counting = s.weight * sub.count(s, m_gap, w_size, a_min, a_max, a_max_end, c_method)
+                occurrences = sub.count(s, m_gap, w_size, a_min, a_max, a_max_end, c_method)
+                if isinstance(s.weight, Fraction) and np.isfinite(occurrences):
+                    counting = s.weight * Fraction(occurrences)
+                else:
+                    counting = s.weight * occurrences
                 c += counting
                 if counting > 0:
                     sp += s.weight

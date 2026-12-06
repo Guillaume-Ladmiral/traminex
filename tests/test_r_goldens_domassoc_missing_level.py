@@ -3,9 +3,8 @@
 R's position-wise table has every level of the stslist factors and removes void
 and, without with.missing, the missing state (seqdomassoc.R:206-208): with
 with.missing = TRUE the missing row and column stay for every domain, also one
-without missing cells, and their zero cells enter the df adjustment. traminex
-added the missing level only to a domain with missing cells (df 1 where R has
-4). Fixture: ``scripts/r_goldens/make_goldens_domassoc_missing_level.R``.
+without missing cells. Structural-zero degrees of freedom use the identifiable
+positive support, as checked by the independent Poisson fit. Historical fixture: ``scripts/r_goldens/make_goldens_domassoc_missing_level.R``.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from r_goldens_utils import assert_structural_poisson_reference
 
 import traminex as tx
 
@@ -93,6 +93,9 @@ def test_missing_level_is_kept_for_every_domain(case: str, struct_zero: bool) ->
         for column in table.columns
     }
     assert ours == _r(case, struct_zero, "table")
+    if struct_zero:
+        assert_structural_poisson_reference(result, "missing", case)
+        return
     expected = _r(case, struct_zero, "stat")
     np.testing.assert_allclose(
         result.iloc[0][list(expected)].to_numpy(dtype=float),

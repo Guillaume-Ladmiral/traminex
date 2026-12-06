@@ -80,8 +80,10 @@ def _time_axis(
 
     # Build full label vector for all positions 0..L-1
     xtlab = getattr(x, "xtlab", None)
-    if isinstance(xtlab, (list, tuple)) and len(xtlab) >= L:
-        labels = [str(xtlab[i]) for i in range(L)]
+    # Any sequence of labels (a list, tuple, NumPy array or pandas Index), as R draws
+    # its column names; an array used to fall back to numbers (TX-INT-20261122-076 a).
+    if xtlab is not None and not isinstance(xtlab, str) and len(xtlab) >= L:
+        labels = [str(label) for label in list(xtlab)[:L]]
     else:
         labels = [str(start + i) for i in range(L)]
 

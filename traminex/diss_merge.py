@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from ._categorical_order import r_factor
+from .sequences import _weight_sum_dtype
 
 
 def _renumber(labels: np.ndarray) -> np.ndarray:
@@ -20,6 +21,14 @@ def _renumber(labels: np.ndarray) -> np.ndarray:
     (TX-AUD-20261019-046); callers refuse missing groups first.
     """
     return r_factor(np.asarray(labels))[1] + 1
+
+
+def _group_sums(codes: np.ndarray, values: np.ndarray, n_groups: int) -> np.ndarray:
+    if values.dtype == np.float64:
+        return np.bincount(codes, weights=values, minlength=n_groups)
+    totals = np.zeros(n_groups, dtype=values.dtype)
+    np.add.at(totals, codes, values)
+    return totals
 
 
 def _wc_asw(D: np.ndarray, labels: np.ndarray, w: np.ndarray) -> float:
@@ -40,22 +49,19 @@ def _wc_asw(D: np.ndarray, labels: np.ndarray, w: np.ndarray) -> float:
     n_groups = int(membership.max()) + 1 if n_cases else 0
     if n_groups < 2:
         raise ValueError("group must contain at least two different values")
-    sizes = np.bincount(membership, weights=weights, minlength=n_groups)
+    weights = weights.astype(_weight_sum_dtype(weights, n_cases), copy=False)
+    sizes = _group_sums(membership, weights, n_groups)
     if np.any(sizes < 1.0):
         return float("nan")
 
-    total = float(sizes.sum())
+    total = sizes.sum()
     weighted_score = 0.0
     for case in range(n_cases):
         if weights[case] <= 0:
             continue
         own = membership[case]
-        sums = np.bincount(
-            membership,
-            weights=weights * matrix[case],
-            minlength=n_groups,
-        )
-        within_sum = float(sums[own])
+        sums = _group_sums(membership, weights * matrix[case], n_groups)
+        within_sum = sums[own]
         within = 0.0 if sizes[own] <= 1.0 else within_sum / (sizes[own] - 1.0)
         between = min(
             float(sums[group] / sizes[group]) for group in range(n_groups) if group != own
@@ -95,7 +101,7 @@ def _validated_inputs(
             raise ValueError("weights must have one value per observation")
         if np.any(~np.isfinite(case_weights)) or np.any(case_weights < 0):
             raise ValueError("weights must be finite and non-negative")
-    if float(case_weights.sum()) <= 0:
+    if not np.any(case_weights > 0):
         raise ValueError("weights must have a positive sum")
     return matrix, _renumber(raw_groups), case_weights.copy()
 
@@ -159,9 +165,12 @@ def dissmergegroups(
     if n_groups < 2:
         raise ValueError("group must contain at least two different values")
 
-    population = float(case_weights.sum())
+    case_weights = case_weights.astype(
+        _weight_sum_dtype(case_weights, case_weights.size), copy=False
+    )
+    population = case_weights.sum()
     minimum_size = float(small) * population if small < 1 else float(small)
-    initial_sizes = np.bincount(membership - 1, weights=case_weights, minlength=n_groups)
+    initial_sizes = _group_sums(membership - 1, case_weights, n_groups)
     if np.any(initial_sizes < 1.0):
         # WeightedCluster's wcClusterQuality cannot compute the ASW then: it
         # warns and returns NA (dissmergegroups.R:124). R's merge loop compares
@@ -177,12 +186,8 @@ def dissmergegroups(
     reference_quality = initial_quality
 
     while n_groups > int(min_group):
-        sizes = np.bincount(
-            membership - 1,
-            weights=case_weights,
-            minlength=n_groups,
-        )
-        if float(sizes.min()) > minimum_size:
+        sizes = _group_sums(membership - 1, case_weights, n_groups)
+        if sizes.min() > minimum_size:
             candidates = list(combinations(range(1, n_groups + 1), 2))
         else:
             smallest = int(np.argmin(sizes)) + 1

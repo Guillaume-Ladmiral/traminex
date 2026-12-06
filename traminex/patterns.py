@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
-from .sequences import STSList
+from .sequences import STSList, _integral_argument
 
 
 def frequent_subsequences(
@@ -67,6 +67,14 @@ def frequent_subsequences(
     *``max_len`` beyond the sequence length.* Lengths longer than ``seqlen``
     contribute nothing, to the numerator or the denominator.
 
+    *Arguments.* ``max_len`` and ``min_support`` are whole numbers (an integral
+    float such as ``2.0`` is accepted; ``True`` and ``2.5`` are refused);
+    ``max_len`` is at least 1 and ``min_support`` is not negative. They and
+    ``support_type`` are checked before any mining.
+
+    *Weights.* Sequence weights are not used: every sequence counts once, even
+    when the object carries weights.
+
     *Ragged sequences.* ``STSList`` stores a rectangular matrix, so shorter
     sequences are padded with the void marker (``"%"`` by default). This
     function treats that marker as an ordinary state: it appears in returned
@@ -80,11 +88,11 @@ def frequent_subsequences(
     x : STSList
         State-sequence object.
     max_len : int, default 3
-        Longest pattern to mine.
+        Longest pattern to mine; at least 1.
     contiguous : bool, default True
         Count sliding windows rather than position combinations.
     min_support : int, default 2
-        Inclusive minimum count for a pattern to be returned.
+        Inclusive minimum count for a pattern to be returned; not negative.
     support_type : {"occurrences", "sequences"}, default "occurrences"
         Whether the count is total occurrences or number of sequences.
 
@@ -93,6 +101,15 @@ def frequent_subsequences(
     list of (tuple of str, int, float)
         ``(pattern, count, support_fraction)``, ordered as described above.
     """
+    # Arguments first, before any mining pass (reviewer item G2-11).
+    if support_type not in ("occurrences", "sequences"):
+        raise ValueError("support_type must be 'occurrences' or 'sequences'")
+    max_len = _integral_argument(max_len, "max_len")
+    min_support = _integral_argument(min_support, "min_support")
+    if max_len < 1:
+        raise ValueError("max_len must be at least 1")
+    if min_support < 0:
+        raise ValueError("min_support must not be negative")
     items: dict[Tuple[int, ...], int] = {}
     seq_support: dict[Tuple[int, ...], int] = {}
     for row in x.data:

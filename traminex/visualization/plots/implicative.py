@@ -12,6 +12,7 @@ from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 from scipy.stats import norm
 
+from ..._rformat import r_number_text
 from ...stats_p2 import SeqImplic
 from ..palette import _state_color, ensure_cmap
 from ..utils import _close_new_figures_on_error, _legend_with_labels, _reserve_legend_space
@@ -253,8 +254,13 @@ def plot_seqimplic(
 
     plotted = -stored.copy()
     plotted[plotted < 0] = np.nan
-    limits = _resolve_ylim(plotted[selected], x.type, ylim)
+    # R takes the limit from all levels, also for an only_levels subset
+    # (seqimplic.R:182-187; reviewer item G10-10).
+    limits = _resolve_ylim(plotted, x.type, ylim)
     thresholds = _confidence_levels(conf_level, x.type)
+    threshold_labels = (
+        [] if conf_level is None else np.atleast_1d(np.asarray(conf_level, dtype=float)).tolist()
+    )
     selected_levels = [x.levels[index] for index in selected]
     titles = _resolve_titles(main, selected_levels, x.levels)
     x_values = np.arange(1, len(x.positions) + 1)
@@ -271,12 +277,21 @@ def plot_seqimplic(
                 linewidth=line_width,
                 **line_options,
             )
-        for threshold in thresholds:
+        for threshold, probability in zip(thresholds, threshold_labels):
             axis.axhline(
                 threshold,
                 color="0.45",
                 linestyle=":",
                 linewidth=line_width,
+            )
+            # R labels each line "Conf.  0.95" at the right end (seqimplic.R:219-229).
+            axis.text(
+                len(x.positions) + 0.4,
+                threshold,
+                f"Conf.  {r_number_text(probability)}",
+                ha="right",
+                va="bottom",
+                fontsize="small",
             )
         axis.set_title(title)
         axis.set_ylim(limits)

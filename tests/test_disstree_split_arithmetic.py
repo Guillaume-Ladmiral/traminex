@@ -103,3 +103,26 @@ def test_splits_match_r_bit_for_bit(case, block, monkeypatch):
             assert split.info[key] == float(fields[key]), key
     expected_fitted = [int(token) for token in rows["fitted"][0][0].split(" ")]
     assert tree.fitted.tolist() == expected_fitted
+
+
+@pytest.mark.parametrize("scale", [1e305, 1e308, 1e-305])
+def test_finite_weight_extremes_keep_the_optimal_split_and_frequency_masses(scale):
+    points = np.array([0, 1, 2, 3, 7, 10])
+    D = np.abs(points[:, None] - points) / 10
+    group = np.array([0, 0, 0, 1, 1, 1])
+    tree = disstree(
+        D,
+        pd.DataFrame({"g": group}),
+        weights=np.full(6, scale),
+        min_size=0.01,
+        max_depth=2,
+        R=2,
+        pval=1.0,
+        weight_permutation="group",
+        random_state=29,
+    )
+    np.testing.assert_array_equal(tree.fitted, [2, 2, 2, 3, 3, 3])
+    assert tree.root.split.info["R2"] == pytest.approx(11 / 23)
+    assert tree.info["n"] / scale == pytest.approx(6.0)
+    assert tree.root.split.info["SCres"] / scale == pytest.approx(0.6)
+    assert tree.root.split.info["pval"] in (0.5, 1.0)

@@ -113,7 +113,10 @@ def state_distribution_plot(
                 labels.append(legend_label)
             bottom += freq[:, k]
         ax.set_ylabel("Proportion")
-        _legend_with_labels(ax, handles, labels, ncol=min(K, 6), fontsize="small")
+        # Beside the bars, not on top of them (reviewer item G10-12).
+        _legend_with_labels(
+            ax, handles, labels, fontsize="small", loc="center left", bbox_to_anchor=(1.01, 0.5)
+        )
     if mode in ("Ht", "dH"):
         ax.plot(xs, ent, color="black", linewidth=1.5, label="Entropy")
     apply_time_axis(ax, x, L, one_based=True)

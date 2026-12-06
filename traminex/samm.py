@@ -11,7 +11,7 @@ import pandas as pd
 
 from ._categorical_order import stable_sorted_unique
 from ._rformat import r_as_character
-from .sequences import STSList
+from .sequences import STSList, _selected_sequence_ids
 from .sequences import alphabet as _real_state_alphabet
 
 
@@ -188,7 +188,7 @@ def _subset_sequences(x: STSList, positions: np.ndarray) -> STSList:
         void_code=x.void_code,
         weights=None if x.weights is None else x.weights[positions].copy(),
         start=x.start,
-        ids=None if x.ids is None else [x.ids[int(position)] for position in positions],
+        ids=_selected_sequence_ids(x.ids, positions),
         missing_color=x.missing_color,
         issues=None,
     )

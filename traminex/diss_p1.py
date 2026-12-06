@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from ._deprecated import MISSING, resolve_deprecated_alias
+from .diss import disscenter
 
 
 def _exact_near_ties(score: np.ndarray, matrix: np.ndarray, weights: np.ndarray) -> np.ndarray:
@@ -35,7 +36,12 @@ def _exact_near_ties(score: np.ndarray, matrix: np.ndarray, weights: np.ndarray)
     rows = set(order[:-1][close].tolist()) | set(order[1:][close].tolist())
     refined = score.copy()
     for row in rows:
-        refined[row] = math.fsum((matrix[row] * weights).tolist())
+        products = matrix[row] * weights
+        refined[row] = (
+            products.sum(dtype=np.longdouble)
+            if weights.dtype == np.longdouble
+            else math.fsum(products.tolist())
+        )
     return refined
 
 
@@ -45,10 +51,27 @@ def _positive_weight_total(weights: np.ndarray) -> float:
     R stops too, on the NaN of a division by this total ("missing value where
     TRUE/FALSE needed", dissrep.R:104-105); this names the cause instead.
     """
-    total = float(weights.sum())
+    total = weights.sum()
     if not total > 0:
         raise ValueError(f"the weights must have a positive total, got {total!r}")
     return total
+
+
+def _representative_weights(weights: Optional[np.ndarray], size: int) -> np.ndarray:
+    if weights is None:
+        return np.ones(size, dtype=float)
+    values = np.asarray(weights, dtype=float)
+    if values.shape[0] != size:
+        raise ValueError("weights must have length equal to number of objects")
+    magnitudes = np.abs(values)
+    positive = magnitudes[magnitudes > 0]
+    if positive.size and np.all(np.isfinite(values)):
+        # Centre and quality calculations multiply weights and reduce totals.
+        # Leave headroom for two factors and their sum on either exponent tail.
+        exponents = np.frexp(positive)[1]
+        if exponents.min() < -480 or exponents.max() > 480:
+            return values.astype(np.longdouble)
+    return values
 
 
 def dissrep(
@@ -164,14 +187,7 @@ def dissrep(
     # R: diss0 <- all(diss == 0) (dissrep.R:16); see the nb rule below.
     diss0 = bool(np.all(diss == 0))
 
-    # Initialize weights
-    if weights is None:
-        weights = np.ones(nbobj, dtype=float)
-    else:
-        weights = np.asarray(weights, dtype=float)
-        if weights.shape[0] != nbobj:
-            raise ValueError("weights must have length equal to number of objects")
-
+    weights = _representative_weights(weights, nbobj)
     weights_sum = _positive_weight_total(weights)
 
     # Determine max distance
@@ -229,7 +245,7 @@ def dissrep(
     # Sort candidates by score, matching R's order(score, decreasing=) which
     # breaks ties by ascending original index (a stable sort), not numpy's
     # default unstable quicksort.
-    score = np.asarray(score, dtype=float)
+    score = np.asarray(score, dtype=weights.dtype)
     if criterion in ("density", "freq"):
         score = _exact_near_ties(score, neighbours.astype(float), weights)
     elif criterion == "dist":
@@ -288,17 +304,15 @@ def dissrep(
 
     # Distance of each object to the global (weighted) centre, exactly as R
     # dissrep: dc.tot <- disscenter(diss, weights=weights).
-    from .diss import disscenter
-
     dc_tot = np.asarray(disscenter(diss, weights=weights), dtype=float)
 
     if nbkeep == 1:
         # Single representative: every object is assigned to it.
-        na_values = np.array([float(weights_sum)])
-        sd_values = np.array([float((dist_repseq[:, 0] * weights).sum())])
+        na_values = np.array([weights_sum])
+        sd_values = np.array([(dist_repseq[:, 0] * weights).sum()])
         md_values = sd_values / weights_sum
-        nb_values = np.array([float(((dist_repseq[:, 0] < pradius_abs) * weights).sum())])
-        dc_values = np.array([float((dc_tot * weights).sum())])
+        nb_values = np.array([((dist_repseq[:, 0] < pradius_abs) * weights).sum()])
+        dc_values = np.array([(dc_tot * weights).sum()])
         variance_values = dc_values / weights_sum
         minidx = np.zeros(nbobj, dtype=int)
 
@@ -315,26 +329,26 @@ def dissrep(
             dist_masked[i, mask] = np.nan
 
         # Per-representative statistics
-        na_values = np.zeros(nbkeep, dtype=float)
-        sd_values = np.zeros(nbkeep, dtype=float)
-        md_values = np.zeros(nbkeep, dtype=float)
-        nb_values = np.zeros(nbkeep, dtype=float)
-        dc_values = np.zeros(nbkeep, dtype=float)
-        variance_values = np.zeros(nbkeep, dtype=float)
+        na_values = np.zeros(nbkeep, dtype=weights.dtype)
+        sd_values = np.zeros(nbkeep, dtype=weights.dtype)
+        md_values = np.zeros(nbkeep, dtype=weights.dtype)
+        nb_values = np.zeros(nbkeep, dtype=weights.dtype)
+        dc_values = np.zeros(nbkeep, dtype=weights.dtype)
+        variance_values = np.zeros(nbkeep, dtype=weights.dtype)
 
         for i in range(nbkeep):
             sel = minidx == i
             sel_idx = np.flatnonzero(sel)
             # R: na <- colSums((!is.na(dist.repseq))*weights) -> weighted count
             # of objects assigned (nearest) to representative i.
-            na_values[i] = float(weights[sel].sum())
-            sd_values[i] = float(np.nansum(dist_masked[:, i] * weights))
+            na_values[i] = weights[sel].sum()
+            sd_values[i] = np.nansum(dist_masked[:, i] * weights)
             # R: MD <- SD/na (dissrep.R:153), a plain division: a representative
             # whose assigned cases all weigh 0 has MD = 0/0 = NaN, not 0.
             with np.errstate(divide="ignore", invalid="ignore"):
-                md_values[i] = np.float64(sd_values[i]) / np.float64(na_values[i])
-            nb_values[i] = float(((dist_masked[:, i] < pradius_abs) * weights).sum())
-            dc_values[i] = float((dc_tot[sel] * weights[sel]).sum())
+                md_values[i] = sd_values[i] / na_values[i]
+            nb_values[i] = ((dist_masked[:, i] < pradius_abs) * weights).sum()
+            dc_values[i] = (dc_tot[sel] * weights[sel]).sum()
             # R: V[i] <- mean(disscenter(diss[sel, sel], weights=weights[sel]))
             sub = diss[np.ix_(sel_idx, sel_idx)]
             variance_values[i] = float(np.mean(disscenter(sub, weights=weights[sel])))
@@ -343,14 +357,14 @@ def dissrep(
         # R: if (diss0) nb <- sum(weights, na.rm=TRUE) (dissrep.R:178): when all
         # objects are identical every one counts as similar to the
         # representative, although no distance is below a zero radius.
-        nb_values = np.full(nbkeep, float(np.nansum(weights)))
+        nb_values = np.full(nbkeep, np.nansum(weights))
 
     # Overall statistics
-    na_total = float(na_values.sum())
-    nb_total = float(nb_values.sum())
-    sd_total = float(sd_values.sum())
+    na_total = na_values.sum()
+    nb_total = nb_values.sum()
+    sd_total = sd_values.sum()
     md_total = sd_total / weights_sum
-    dc_total = float((dc_tot * weights).sum())
+    dc_total = (dc_tot * weights).sum()
     variance_total = dc_total / weights_sum
 
     # Append totals
@@ -389,7 +403,7 @@ def dissrep(
 
     # Overall quality (dissrep.R:188), plain division as in R.
     with np.errstate(divide="ignore", invalid="ignore"):
-        quality = float(np.float64(dc_total - sd_total) / np.float64(dc_total))
+        quality = float((dc_total - sd_total) / dc_total)
 
     # Get representative indices in original ordering
     representatives = score_sort[idxrep]
@@ -397,10 +411,14 @@ def dissrep(
     # Get distances to nearest representative for each sequence
     dist_to_rep = np.min(dist_repseq, axis=1)
 
-    # Build result dictionary
+    # Absolute output sums may exceed float64; their relative summaries above
+    # were computed before narrowing, including the zero-weight conventions.
+    with np.errstate(over="ignore"):
+        score = score.astype(float, copy=True)
+        stats = stats.astype(float)
     result = {
         "representatives": representatives,
-        "scores": score.copy(),
+        "scores": score,
         "statistics": stats,
         "quality": quality,
         "distances": dist_to_rep,
@@ -409,7 +427,7 @@ def dissrep(
             "criterion": criterion,
             "dmax": dmax,
             "pradius": pradius_abs,
-            "weights_sum": weights_sum,
+            "weights_sum": float(weights_sum),
             "coverage": pctrep,
             "nrep": nbkeep,
         },

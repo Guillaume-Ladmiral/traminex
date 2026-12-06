@@ -23,14 +23,23 @@ def stable_sorted_unique(values: Sequence[object]) -> list[object]:
     which needs ICU), as ``levels(factor(x))`` does; a mix sorts by the text of
     each value in that collation. This replaced a portable case-folded key that
     differed from R for punctuation and accents (TX-AUD-20261011-015, -017).
+    Equal values (``True`` and ``1``, ``1`` and ``1.0``) count once, the first one
+    kept; a set makes the pass linear (TX-INT-20261122-061).
     """
     observed: list[object] = []
+    seen: set[object] = set()
     for value in values:
         missing = pd.isna(value)
         if isinstance(missing, (bool, np.bool_)) and bool(missing):
             continue
-        if value not in observed:
-            observed.append(value)
+        try:
+            if value in seen:
+                continue
+            seen.add(value)
+        except TypeError:  # an unhashable value: compare it with the list
+            if value in observed:
+                continue
+        observed.append(value)
 
     if observed and all(isinstance(value, Real) for value in observed):
         return list(sorted(cast(list[Real], observed)))
@@ -204,19 +213,28 @@ def r_factor_levels(
     """
     observed: list[object] = []
     seen: set[object] = set()
+    kinds: set[str] = set()
     for value in np.asarray(values, dtype=object).ravel().tolist():
         missing = pd.isna(value)
         if isinstance(missing, (bool, np.bool_)) and bool(missing):
             continue
+        if isinstance(value, (bool, np.bool_)):
+            kinds.add("boolean")
+        elif isinstance(value, Real):
+            kinds.add("number")
         value = _as_r_value(value)
         if value not in seen:
             seen.add(value)
             observed.append(value)
     if declared is not None:
         return [_as_r_value(level) for level in declared if _as_r_value(level) in seen]
-    if all(isinstance(value, (bool, np.bool_)) for value in observed):
+    # Kinds are read from the values as given: the set above merges True with 1 (and False
+    # with 0), which hid that mix and left those cases uncoded (TX-INT-20261122-017).
+    if kinds != {"boolean", "number"} and all(
+        isinstance(value, (bool, np.bool_)) for value in observed
+    ):
         return sorted(observed, key=bool)
-    if all(
+    if kinds != {"boolean", "number"} and all(
         isinstance(value, Real) and not isinstance(value, (bool, np.bool_)) for value in observed
     ):
         return sorted(observed, key=lambda value: cast(float, value))
@@ -304,6 +322,37 @@ _R_HEX = re.compile(r"0[xX]([0-9a-fA-F]*)(?:\.([0-9a-fA-F]*))?(?:[pP]([+-]?)([0-
 _R_DECIMAL = re.compile(r"([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?)([0-9]+))?")
 
 
+def _hex_value(
+    digits: str, exponent_sign: str | None, exponent: str | None, fraction_digits: int
+) -> float:
+    """The correctly rounded double of hexadecimal ``digits`` times 2**exponent.
+
+    The mantissa is scaled exactly, so a long mantissa with a large negative
+    exponent keeps its value: "0x1" followed by 256 zeros and "p-1024" is 1, not
+    the overflow to infinity of converting the mantissa first (TX-INT-20261122-039).
+    A result beyond the double range is infinity or zero without building the
+    power of two.
+    """
+    mantissa = int(digits or "0", 16)
+    if mantissa == 0:
+        return 0.0
+    exponent_digits = (exponent or "0").lstrip("0") or "0"
+    if len(exponent_digits) > 18:  # beyond any double, and beyond int()'s digit limit
+        return 0.0 if exponent_sign == "-" else math.inf
+    power = (-1 if exponent_sign == "-" else 1) * int(exponent_digits) - 4 * fraction_digits
+    magnitude = mantissa.bit_length() + power  # 2**(magnitude-1) <= value < 2**magnitude
+    if magnitude > 1025:
+        return math.inf
+    if magnitude < -1075:
+        return 0.0
+    try:
+        if power >= 0:
+            return float(mantissa << power)
+        return mantissa / (1 << -power)
+    except OverflowError:
+        return math.inf
+
+
 def r_string_to_double(text: str) -> float | None:
     """R's ``as.numeric`` for one string; ``None`` stands for R's ``NA``.
 
@@ -339,12 +388,9 @@ def r_string_to_double(text: str) -> float | None:
         if not finished(body[match.end() :]):
             return None
         whole, fraction, exponent_sign, exponent = match.groups()
-        digits = whole + (fraction or "")
-        power = (-1 if exponent_sign == "-" else 1) * int(exponent or "0")
-        try:
-            return sign * math.ldexp(float(int(digits or "0", 16)), power - 4 * len(fraction or ""))
-        except OverflowError:
-            return sign * math.inf
+        return sign * _hex_value(
+            whole + (fraction or ""), exponent_sign, exponent, len(fraction or "")
+        )
 
     match = _R_DECIMAL.match(body)
     assert match is not None  # the pattern matches the empty string

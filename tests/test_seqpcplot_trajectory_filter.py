@@ -133,3 +133,30 @@ def test_audit_reproduction_draws_every_sequence_of_the_kept_trajectory():
         fig, ax = seqpcplot(sequences, filt=seqpcfilter("cumfreq", level=level))
         assert len(ax.lines) == count
         plt.close(fig)
+
+
+@pytest.mark.parametrize("kind", ["events", "states"])
+@pytest.mark.parametrize("scale", [1.0, 1e308, np.nextafter(0.0, 1.0)])
+def test_minfreq_draws_the_same_positive_weight_trajectories_at_any_scale(kind, scale):
+    import traminex as tx
+
+    if kind == "events":
+        trajectories = tx.seqecreate(id=[1, 2, 3, 4], timestamp=[1] * 4, event=["A", "A", "B", "C"])
+    else:
+        trajectories = tx.seqdef([["A"], ["A"], ["B"], ["C"]])
+    trajectories.weights = [scale, scale, scale, 0.0]
+    fig, axis = tx.seqpcplot(trajectories, filt=tx.seqpcfilter("minfreq", level=0.3))
+    try:
+        assert [line.get_ydata().tolist() for line in axis.lines] == [[1.0], [1.0], [2.0]]
+    finally:
+        plt.close(fig)
+
+
+def test_linear_filter_draws_a_positive_trajectory_below_the_float_share_range():
+    data = seqecreate(id=[1, 2, 3], timestamp=[1] * 3, event=["A", "B", "C"])
+    data.weights = [1e308, np.nextafter(0.0, 1.0), 0]
+    fig, axis = seqpcplot(data, filt=seqpcfilter("linear"))
+    try:
+        assert [line.get_ydata().tolist() for line in axis.lines] == [[1.0], [2.0]]
+    finally:
+        plt.close(fig)

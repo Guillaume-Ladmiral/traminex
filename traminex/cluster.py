@@ -33,6 +33,12 @@ def medoid_index(D: np.ndarray) -> int:
     int
         Index of the medoid observation (0-based)
     """
+    try:
+        D = np.asarray(D, dtype=float)
+    except (TypeError, ValueError):
+        raise TypeError("D must be a square distance matrix") from None
+    if D.ndim != 2 or D.shape[0] != D.shape[1]:
+        raise ValueError("D must be a square distance matrix")
     s = D.sum(axis=1)
     return int(np.argmin(s))
 
@@ -89,7 +95,11 @@ def cluster_summary(x, labels: np.ndarray, D: Optional[np.ndarray] = None) -> pd
     If D is provided, computes medoid per cluster using within-cluster distances.
     Returns a DataFrame with one row per cluster and columns:
       - cluster, size, medoid_index (zero-based row of the cluster's medoid in
-        ``x``), and state_<state> columns with mean durations
+        ``x``), and state_<state> columns with mean durations, one per real state
+        (the missing and void markers have no column; reviewer item G9-10)
+
+    Sequence weights are not used: sizes count sequences, durations are plain
+    means and the medoid is the unweighted one.
     """
     from .stats import seqistatd
 
@@ -102,6 +112,7 @@ def cluster_summary(x, labels: np.ndarray, D: Optional[np.ndarray] = None) -> pd
 
     labels = np.asarray(labels)
     K = len(x.alphabet)
+    markers = {int(code) for code in (x.nr_code, x.void_code) if code is not None}
     durations = seqistatd(x, include_missing=False)
     rows = []
     for c in np.unique(labels):
@@ -119,7 +130,8 @@ def cluster_summary(x, labels: np.ndarray, D: Optional[np.ndarray] = None) -> pd
         }
         mean_dur = durations[idx].mean(axis=0) if size > 0 else np.zeros(K)
         for k in range(K):
-            row[f"state_{x.alphabet[k]}"] = float(mean_dur[k])
+            if k not in markers:
+                row[f"state_{x.alphabet[k]}"] = float(mean_dur[k])
         rows.append(row)
     return pd.DataFrame(rows).sort_values("cluster").reset_index(drop=True)
 
@@ -247,6 +259,8 @@ def seqrep(
             "seqrep got keyword(s) it cannot use when diss is given: " f"{sorted(dist_kwargs)}"
         )
     diss = np.asarray(diss, dtype=float)
+    if diss.shape != (x.nseq, x.nseq):  # as seqrep_grp refuses (TX-INT-20261122-068)
+        raise ValueError("diss must be a square matrix with one row per sequence")
 
     resolved_score = None if score is None else np.asarray(score, dtype=float)
     if resolved_score is None and criterion == "prob":
@@ -289,11 +303,10 @@ def seqrep(
         weights=weights,
         random_state=random_state,
     )
-    # dissrep owns the effective score for its density/frequency/distance and
-    # random routes.  Preserve that public result instead of returning a scalar
-    # NaN when seqrep did not precompute prob/mscore scores itself.
-    if resolved_score is None:
-        resolved_score = np.asarray(rep["scores"], dtype=float)
+    # The criterion's scores, as R's attr(, "Scores"): dissrep computes them for its
+    # density, freq, dist and random routes even when a score is passed, and uses
+    # the precomputed prob and mscore scores as given (TX-INT-20261122-068).
+    resolved_score = np.asarray(rep["scores"], dtype=float)
     idx = rep["representatives"]
     distance_matrix = diss[:, idx].astype(float, copy=True)
     if idx.size > 1:
@@ -444,7 +457,8 @@ def seqrep_grp(
     if diss is None:
         from .distances import seqdist
 
-        diss = seqdist(x, with_missing=bool(with_missing), **dist_kwargs)
+        # R passes weighted on to seqdist (seqrep-grp.R:30-35; TX-INT-20261122-024).
+        diss = seqdist(x, with_missing=bool(with_missing), weighted=weighted, **dist_kwargs)
     diss = np.asarray(diss, dtype=float)
     if diss.shape != (x.nseq, x.nseq):
         raise ValueError("diss must be a square matrix with one row per sequence")

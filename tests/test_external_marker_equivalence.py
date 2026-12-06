@@ -128,9 +128,11 @@ def test_canonicalized_maps_external_markers_into_the_alphabet():
 
 
 def test_canonicalized_merges_external_marker_into_existing_text_slot():
-    """A combined object (``group_compare._combine_sequences``) can carry the
-    marker text as an alphabet member while the marker code is external;
-    canonicalization must merge into that slot, not append a duplicate."""
+    """An object can carry the marker text as an alphabet member while the
+    marker code is external (``group_compare._combine_sequences`` built such
+    objects until TX-INT-20261122-025 and -026); canonicalization merges into
+    that slot, as seqdef reads such an entry (TX-INT-20261122-055), and does
+    not append a duplicate."""
     half = STSList(
         np.array([[0, 3, 1, 4], [1, 1, 4, 4]]),
         alphabet=["A", "B", "*"],
@@ -192,11 +194,22 @@ def test_transition_count_matrix_agrees_between_representations():
 
 
 def test_transition_heatmap_renders_external_markers():
+    # TX-INT-20261122-042: the test rendered and closed without asserting anything. The
+    # sequence A A * % has one transition between real states, A -> A; the transition to the
+    # missing marker and the void cell are not states (seqtrate's default), and a state
+    # with no outgoing transition gets a row of 0 (seqtrate.R:105-106). So the rates are
+    # [[1, 0], [0, 0]] over the states A and B, counted here by hand.
     from traminex.visualization.plots.transitions import transition_heatmap
 
-    ext, _ = _fx_a()
-    fig, _ax = transition_heatmap(ext)
-    plt.close(fig)
+    expected = np.array([[1.0, 0.0], [0.0, 0.0]])
+    for x in _fx_a():
+        fig, ax = transition_heatmap(x, seaborn=False)
+        fig.canvas.draw()
+        drawn = np.ma.filled(np.ma.asarray(ax.images[0].get_array(), dtype=float), np.nan)
+        np.testing.assert_array_equal(drawn, expected)
+        assert [t.get_text() for t in ax.get_xticklabels()] == ["A", "B"]
+        assert [t.get_text() for t in ax.get_yticklabels()] == ["A", "B"]
+        plt.close(fig)
 
 
 def test_distribution_plot_and_chronogram_render_external_markers():

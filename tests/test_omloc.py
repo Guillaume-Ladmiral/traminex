@@ -352,3 +352,14 @@ def test_omloc_accepts_array_like_integer_input(seqmat):
     actual = omloc(seqmat.tolist(), subm_base=2.0)
 
     np.testing.assert_allclose(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("timevarying", [False, True])
+def test_omloc_accepts_finite_trate_weights_with_large_total(timevarying):
+    matrix = np.array([[0, 0, 1], [1, 0, 1]])
+    options = {"subm_base": "TRATE", "subm_timevarying": timevarying, "trate_smoothing": 0.0}
+    ordinary = omloc(matrix, trate_weights=[1.0, 1.0], **options)
+    with np.errstate(over="raise"):
+        actual = omloc(matrix, trate_weights=[1e308, 1e308], **options)
+    assert ordinary[0, 1] > 0
+    np.testing.assert_array_equal(actual, ordinary)

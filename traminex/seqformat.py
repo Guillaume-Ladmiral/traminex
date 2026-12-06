@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import warnings
 from collections.abc import Callable, Mapping
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any, Sequence, cast
 
 import numpy as np
@@ -11,13 +11,13 @@ import pandas as pd
 
 from ._categorical_order import r_character_rank, r_seqstatl_order
 from ._deprecated import _caller_stacklevel
-from ._rformat import r_as_character
+from ._rformat import r_as_character, r_number_text
 from ._sequence_builders import (
     build_sts_from_state_matrix,
     seqdef_labels_and_palette,
     validate_seq_kwargs,
 )
-from .sequences import STSList, _require_stslist
+from .sequences import STSList, _integral_argument, _require_stslist, _validate_sequence_ids
 
 
 class _OmittedId:
@@ -145,7 +145,7 @@ def seqformat(
                 warnings.warn(
                     "'pvar' ignored because 'pdata' is not a data frame",
                     UserWarning,
-                    stacklevel=2,
+                    stacklevel=_caller_stacklevel(),
                 )
         elif isinstance(pdata, pd.DataFrame):
             raise ValueError("'pvar' required when 'pdata' is a data frame")
@@ -154,7 +154,7 @@ def seqformat(
         warnings.warn(
             'covar ignored when to is not "SRS"',
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
         covar = None
     if to == "TSE" and tevent is None:
@@ -557,7 +557,7 @@ def _raw_sts_for_tse(
             f"'missing' set as \"c('{data.nr}','{data.void}')\", the 'nr' and 'void' "
             "code from the 'data' state sequence object",
             UserWarning,
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
         raw = np.empty((data.nseq, len(positions)), dtype=object)
         for row_index in range(data.nseq):
@@ -640,9 +640,8 @@ def _selector_values(data: Any, selector: int | str) -> list[object]:
             raise ValueError("'id' invalid type or unknown value")
         if selector > data.seqlen:
             raise ValueError("undefined columns selected")
-        return list(
-            pd.unique([data._state_for_code(int(code)) for code in data.data[:, selector - 1]])
-        )
+        labels = (data._state_for_code(int(code)) for code in data.data[:, selector - 1])
+        return list(pd.unique(np.fromiter(labels, dtype=object, count=data.nseq)))
     raise ValueError("'id' invalid type or unknown value")
 
 
@@ -661,19 +660,19 @@ def _resolve_tse_ids(
         warnings.warn(
             "'id' set to NULL as it is not specified (backward compatibility with TraMineR 1.8)",
             UserWarning,
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
         warnings.warn(
             "replacing original IDs in the output by the sequence indexes",
             UserWarning,
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
         return list(range(1, nseq + 1))
     if id is None:
         warnings.warn(
             "replacing original IDs in the output by the sequence indexes",
             UserWarning,
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
         return list(range(1, nseq + 1))
     if isinstance(id, Sequence) and not isinstance(id, (str, bytes, bytearray)):
@@ -693,7 +692,7 @@ def _resolve_tse_ids(
         raise ValueError("'id' invalid type or unknown value")
     if len(values) != nseq:
         raise ValueError(f"'id' must contain {nseq} IDs")
-    return values
+    return _validate_sequence_ids(values, nseq)
 
 
 def _tevent_values(tevent: pd.DataFrame, source: str, target: str) -> list[str] | None:
@@ -753,6 +752,11 @@ def _validate_stsep(stsep: str | None, from_: str) -> None:
             raise ValueError("'stsep' must be a character")
 
 
+def _is_integer(value: object) -> bool:
+    """An integer that is not a boolean: a Python int or a NumPy integer."""
+    return isinstance(value, Integral) and not isinstance(value, (bool, np.bool_))
+
+
 def _selector_list(
     selector: Sequence[int | str] | int | str | None,
     *,
@@ -760,12 +764,16 @@ def _selector_list(
 ) -> list[int | str] | None:
     if selector is None:
         return None
-    if isinstance(selector, (str, int)) and not isinstance(selector, bool):
-        values: list[int | str] = [selector]
-    elif isinstance(selector, Sequence) and not isinstance(selector, (str, bytes, bytearray)):
+    if isinstance(selector, str) or _is_integer(selector):
+        values: list[int | str] = [selector]  # type: ignore[list-item]
+    elif isinstance(selector, np.ndarray) and selector.ndim == 1:
+        values = selector.tolist()
+    elif isinstance(selector, Sequence) and not isinstance(selector, (bytes, bytearray)):
         values = list(selector)
     else:
         raise ValueError(f"'{name}' must be a vector of positive integers or strings")
+    # NumPy integers select like Python ints, as in seqdef (TX-INT-20261122-070).
+    values = [int(value) if _is_integer(value) else value for value in values]
     all_int = bool(values) and all(
         isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in values
     )
@@ -906,22 +914,10 @@ def _r_state_text(value: object) -> str:
     if isinstance(value, (int, np.integer)):
         return str(int(value))
     if isinstance(value, (float, np.floating)):
-        numeric = float(value)
-        if np.isposinf(numeric):
-            return "Inf"
-        if np.isneginf(numeric):
-            return "-Inf"
-        if numeric == 0:
-            return "0"
-        fixed = format(numeric, ".15g")
-        scientific = np.format_float_scientific(
-            numeric,
-            precision=14,
-            unique=True,
-            trim="-",
-            exp_digits=2,
-        )
-        return scientific if len(scientific) < len(fixed) else fixed
+        # R's as.character of a double: 15 significant digits, fixed notation unless
+        # scientific is shorter (TX-INT-20261122-016; C's "%.15g" switched to
+        # scientific at 1e15 and merged distinct 16-digit values).
+        return r_number_text(float(value))
     if isinstance(value, (complex, np.complexfloating)):
         # R's as.character: each part as a double, the imaginary sign between, "i" last
         # ("1+1i", "-1-2.5i", "1+0i" for a negative zero, "Inf-Infi"); 2026-11-08, gap part 4.
@@ -935,18 +931,41 @@ def _r_state_text(value: object) -> str:
     return str(value)
 
 
+def _r_strsplit_pattern(value: str, pattern: re.Pattern[str]) -> list[str]:
+    """Base R ``strsplit`` of one string by a compiled regular expression.
+
+    R's loop (``character.c``) searches the remaining text: a match that ends at the
+    start of that text (an empty match there) yields its first character, any other
+    match the text before it; a non-empty remainder is the last piece. So a trailing
+    separator leaves no empty piece, and a pattern that matches the empty string splits
+    into single characters instead of adding empty pieces (TX-INT-20261122-011).
+    """
+    parts: list[str] = []
+    rest = value
+    while rest:
+        match = pattern.search(rest)
+        if match is None:
+            break
+        if match.end() > 0:
+            parts.append(rest[: match.start()])
+            rest = rest[match.end() :]
+        else:
+            parts.append(rest[0])
+            rest = rest[1:]
+    if rest:
+        parts.append(rest)
+    return parts
+
+
 def _r_strsplit(value: str, separator: str) -> list[str]:
-    """Approximate base R ``strsplit`` for seqformat's scalar regex routes."""
+    """Base R ``strsplit`` for seqformat's scalar regex routes."""
     if separator == "":
         return list(value)
     try:
-        parts = re.split(separator, value)
+        pattern = re.compile(separator)
     except re.error as exc:
         raise ValueError(str(exc)) from exc
-    # Base R discards exactly one empty component at the right boundary.
-    if parts and parts[-1] == "":
-        parts.pop()
-    return parts
+    return _r_strsplit_pattern(value, pattern)
 
 
 def _decompress_one_column(
@@ -1189,7 +1208,7 @@ def _normalize_sts_input(
             f"'missing' set as \"c('{data.nr}','{data.void}')\", the 'nr' and 'void' "
             "code from the 'data' state sequence object",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
         raw = np.empty((data.nseq, len(positions)), dtype=object)
         special = {code for code in (data.nr_code, data.void_code) if code is not None}
@@ -1202,8 +1221,10 @@ def _normalize_sts_input(
             for i, state in enumerate(data.alphabet)
             if i not in (data.nr_code, data.void_code)
         ]
+        # A subset keeps each column's time: its label and the start of its first
+        # column (TX-INT-20261122-071; R names the columns of start 10 T12, T13).
         if data.xtlab is None:
-            columns = [f"T{position + 1}" for position in positions]
+            columns = [f"T{data.start + position}" for position in positions]
         else:
             columns = [str(data.xtlab[position]) for position in positions]
         return _materialize_sts(
@@ -1214,12 +1235,16 @@ def _normalize_sts_input(
             void=data.void,
             real_alphabet=real_alphabet,
             source=data,
-            start=data.start,
+            start=data.start + positions[0] if positions else data.start,
         )
 
     matrix, ids, columns = _table_to_matrix(data, var=var)
     if matrix.shape[1] == 1:
         matrix, columns = _decompress_one_column(matrix, stsep=stsep)
+        if ids is None and not isinstance(data, (pd.DataFrame, pd.Series)):
+            # R's seqdecomp names the rows of a matrix without row names "[1]",
+            # "[2]", ... (seqdecomp.R:23-26); a data frame keeps its own (G2-04).
+            ids = [f"[{index}]" for index in range(1, matrix.shape[0] + 1)]
     raw = _consume_missing_tokens(matrix, missing)
     return _materialize_sts(raw, ids=ids, columns=columns)
 
@@ -1241,7 +1266,16 @@ def _normalize_sps_input(
         raise ValueError("'data' must be a data frame or a matrix")
     if is_python_sequence and not isinstance(data, table_types):
         if not all(isinstance(value, str) for value in data):
-            raise ValueError("'data' SPS sequence must be one-dimensional and contain only strings")
+            # Rows given as a list of lists read like the same rows as a 2-D
+            # array, as on the STS route (reviewer item G1-07).
+            from .format import _as_rectangular_object
+
+            try:
+                data = _as_rectangular_object(data)
+            except ValueError:
+                raise ValueError(
+                    "'data' SPS sequence must be one-dimensional and contain only strings"
+                ) from None
     elif not isinstance(data, table_types):
         raise ValueError("'data' must be a data frame or a matrix")
     matrix, _source_ids, _columns = _table_to_matrix(data, var=var)
@@ -1307,8 +1341,8 @@ def _resolve_column(data: pd.DataFrame, selector: object, *, name: str) -> objec
         if selector not in data.columns:
             raise ValueError("undefined columns selected")
         return selector
-    if isinstance(selector, int) and not isinstance(selector, bool) and selector > 0:
-        position = selector - 1
+    if _is_integer(selector) and selector > 0:  # type: ignore[operator]
+        position = int(selector) - 1  # type: ignore[call-overload]
         if position >= data.shape[1]:
             raise ValueError("undefined columns selected")
         return data.columns[position]
@@ -1415,7 +1449,7 @@ def _normalize_spell_input(
         warnings.warn(
             "'pvar' ignored because 'pdata' is not a data frame",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
     if process and isinstance(pdata, str) and pdata != "auto":
         raise ValueError("incorrect number of dimensions")
@@ -1461,14 +1495,14 @@ def _normalize_spell_input(
             warnings.warn(
                 "No positive value in 'end' column!",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=_caller_stacklevel(),
             )
         if isinstance(pdata, pd.DataFrame) or pdata == "auto":
             mode = "year2age"
         else:
             mode = "age2age"
         axis_start = 1
-        width = int(limit)
+        width = _integral_argument(limit, "limit")
         columns = [f"a{i}" for i in range(1, width + 1)]
     else:
         if not isinstance(pdata, pd.DataFrame):
@@ -1592,7 +1626,7 @@ def _normalize_spell_input(
                     f"skipping episode {local_index + 1} for case {sequence_index + 1} "
                     "due to missing start/end time",
                     UserWarning,
-                    stacklevel=2,
+                    stacklevel=_caller_stacklevel(),
                 )
                 continue
             if mode == "age2year" and birth is None:
@@ -1600,7 +1634,7 @@ def _normalize_spell_input(
                     f"skipping episode {local_index + 1} for case {sequence_index + 1} "
                     "due to missing start/end time",
                     UserWarning,
-                    stacklevel=2,
+                    stacklevel=_caller_stacklevel(),
                 )
                 continue
             sstart = _spell_position(
@@ -1629,14 +1663,14 @@ def _normalize_spell_input(
                     previous_position = int(previous_end - axis_start + 1)
                 if sstart not in (previous_position, previous_position + 1):
                     duration = sstart - (previous_position + 1)
-                    if duration > 0 and sstart - 1 < width and sstart > 0 and previous_end > 0:
+                    if duration > 0 and sstart > 0 and previous_end > 0:
                         lo = max(previous_position, 0)
                         hi = min(sstart - 1, width)
                         raw[sequence_index, lo:hi] = fillblanks
 
             state = local_states[local_index]
             duration = sstop - sstart + 1
-            if duration < 0 or sstop <= 0 or sstart < 0 or state is None:
+            if duration < 0 or sstop <= 0 or state is None:
                 continue
             if sstop <= width:
                 lo = max(sstart - 1, 0)
@@ -1654,28 +1688,28 @@ def _normalize_spell_input(
             f"{len(start_before_birth)} cases with a spell starting before birth year. "
             "Indexes in attribute 'issues'",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
     if spell_before_birth:
         warnings.warn(
             f"{len(spell_before_birth)} empty sequences because of spell occurring before "
             "birth year. Indexes in attribute 'issues'",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
     if empty_missing_start:
         warnings.warn(
             f"{len(empty_missing_start)} empty sequences because of missing start time. "
             "Indexes in attribute 'issues'",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
     if truncated:
         warnings.warn(
             f"{len(truncated)} sequences truncated at limit {width} . "
             "Indexes in attribute 'issues'",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
     return _materialize_sts(
         raw,
@@ -2039,6 +2073,8 @@ def STS_to_TSE(
     """
     import pandas as pd
 
+    if time_col in {"id", "state"}:  # as toPersonPeriod refuses (TX-INT-20261122-072)
+        raise ValueError("time_col must differ from 'id' and 'state'")
     ids: list[object] = list(x.ids) if x.ids is not None else list(range(1, x.nseq + 1))
     rows = []
     for i in range(x.nseq):

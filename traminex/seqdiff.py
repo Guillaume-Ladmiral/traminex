@@ -27,10 +27,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._categorical_order import r_character_order, r_factor_levels
+from ._categorical_order import r_character_order, r_factor
 from ._deprecated import _caller_stacklevel
 from ._rformat import r_as_character
-from .sequences import STSList, _remap_issues
+from .sequences import STSList, _remap_issues, _selected_sequence_ids
 
 
 def _time_labels(x: STSList) -> list[str]:
@@ -151,7 +151,7 @@ def _subset_window(
         void_code=x.void_code,
         weights=(None if x.weights is None else np.asarray(x.weights, dtype=float)[rows].copy()),
         start=x.start + (int(columns[0]) if columns.size else 0),
-        ids=None if x.ids is None else [x.ids[int(row)] for row in rows],
+        ids=_selected_sequence_ids(x.ids, rows),
         missing_color=x.missing_color,
         issues=_remap_issues(x.issues, rows),
     )
@@ -177,8 +177,13 @@ def _ordinary_group(
             levels = r_character_order([str(value) for value in observed_values])
         else:
             # Numbers by value, booleans False first; text mixed with numbers is
-            # refused, as by the other group functions (TX-AUD-20261010-096).
-            levels = r_factor_levels(observed_values)
+            # refused, as by the other group functions (TX-AUD-20261010-096). Levels
+            # are R's text, so numbers equal to 15 digits share one level, as in R's
+            # factor() (TX-INT-20261122-067).
+            labels, codes, _ = r_factor(values)
+            labeled = np.full(n_sequences, None, dtype=object)
+            labeled[codes >= 0] = np.asarray(labels, dtype=object)[codes[codes >= 0]]
+            return labeled, list(labels)
 
     def factor_label(level: object) -> str:
         # R's as.character: FALSE/TRUE, 1e+05, 0.3 (TX-AUD-20261010-026).
@@ -282,6 +287,7 @@ def seqdiff(
     stat_columns = ["Pseudo F", "Pseudo Fbf", "Pseudo R2", "Bartlett", "Levene"]
     stat_rows: list[np.ndarray] = []
     discrepancy_rows: list[np.ndarray] = []
+    residual_fractions = []
 
     for position in positions:
         columns = np.arange(position + c0 - 1, position + c1, dtype=int)
@@ -347,6 +353,10 @@ def seqdiff(
         )
         stat_rows.append(result.stat["t0"].reindex(stat_columns).to_numpy(dtype=float))
 
+        inertia = result.anova_table["SS"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            residual_fractions.append(np.divide(inertia["Res"], inertia["Total"]))
+
         discrepancy = result.groups["discrepancy"]
         row = np.zeros(len(level_labels) + 1, dtype=float)
         for index, label in enumerate(level_labels):
@@ -370,4 +380,6 @@ def seqdiff(
         columns=level_labels + ["Total"],
         index=window_labels,
     )
+    # Retain the directly measured ratio when the reported R-squared rounds to one.
+    discrepancy.attrs["residual_fractions"] = tuple(residual_fractions)
     return {"stat": stat, "discrepancy": discrepancy}

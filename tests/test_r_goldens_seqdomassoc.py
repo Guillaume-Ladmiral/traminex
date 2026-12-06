@@ -20,7 +20,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from r_goldens_utils import R_DIFFERENCE_ATOL, R_GOLDEN_ATOL, load_golden, load_golden_lines
+from r_goldens_utils import (
+    R_DIFFERENCE_ATOL,
+    R_GOLDEN_ATOL,
+    assert_structural_poisson_reference,
+    load_golden,
+    load_golden_lines,
+)
 
 from traminex import seqdef, seqdomassoc
 
@@ -210,10 +216,15 @@ def _window_definition(section: str, pair: str) -> dict[str, float]:
 @pytest.mark.parametrize("case", list(_CASES))
 def test_seqdomassoc_r2_routes_and_controls_match_oracle(case):
     assert {row["case"] for row in _r2_rows()} == set(_CASES)
-    out = _run_case(_CASES[case])
+    corrected = case in {"overall_missing_keep", "eq_uw_first", "eq_weighted_prop"}
+    config = {**_CASES[case], "cross_table": True} if corrected else _CASES[case]
+    out = _run_case(config)
     expected, columns, index = _expected_frame(case)
     assert list(out.columns) == columns
     assert list(out.index) == index
+    if corrected:
+        assert_structural_poisson_reference(out, "r2", case)
+        return
     if case == "overall_wrange_cross":
         definition = np.array(
             [[_window_definition("stat", pair)[column] for column in columns] for pair in index]

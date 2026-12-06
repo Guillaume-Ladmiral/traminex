@@ -97,7 +97,8 @@ from typing import Any
 # + make_goldens_disstree_weighted_gate.R and make_goldens_consumed_items.R (2026-11-02: what the
 #   other libraries use and no test here ran).
 # + make_goldens_study_findings.R (2026-11-07: the 2026-10-25 study's findings).
-EXPECTED_SCRIPT_COUNT = 210
+# + make_goldens_integrated_audit_fixes.R (2026-11-22: the integrated audit's findings).
+EXPECTED_SCRIPT_COUNT = 211
 # 612 + 5 cycle-6 F-001 seqmaintokens default-k fixtures (make_goldens_precarity.R)
 # + 4 cycle-6 F-003 case-weight edge-case fixtures (make_goldens_dissvar.R,
 # make_goldens_disscenter.R) + 5 cycle-6 section-9 seqalign DP-matrix fixtures
@@ -217,7 +218,8 @@ EXPECTED_SCRIPT_COUNT = 210
 # + 1 weighted-gate fixture (make_goldens_disstree_weighted_gate.R) and 1 consumed-items fixture
 #   (make_goldens_consumed_items.R; 2026-11-02).
 # + 1 study-findings fixture (make_goldens_study_findings.R; 2026-11-07).
-EXPECTED_FIXTURE_COUNT = 820
+# + 1 integrated-audit fixture (make_goldens_integrated_audit_fixes.R; 2026-11-22).
+EXPECTED_FIXTURE_COUNT = 821
 HELPER_SCRIPTS = frozenset({"make_goldens_corestats.R"})
 DIAGNOSTIC_SCRIPTS = frozenset(
     {
@@ -563,12 +565,8 @@ def validate_ownership(
         )
 
 
-#: Third-party R packages that a generator depends on but that the retained CRAN
-#: archives cannot pin. ``survival`` is a *recommended* package supplied by the R
-#: installation, so it resolves from the system library even under ``R_LIBS``
-#: pointing at the isolated oracle library. Its version is recorded here as
-#: provenance -- informative when it changes, but never a fixture byte-diff, which
-#: is what made the documented two-pass proof unrunnable (cycle-4b F-002).
+#: Compatible versions for scientific runtime comparisons. Exact fixture geometry
+#: also depends on the version of lines.survfit used during regeneration.
 UNPINNED_DEPENDENCY_FLOORS = {"survival": "3.8.9"}
 
 #: R's base packages (``installed.packages(priority = "base")`` under R 4.6.2), which
@@ -784,10 +782,21 @@ def _refuse_in_place(repo: Path) -> None:
 _PINNED_LOCALE = {"LC_ALL": "C.UTF-8", "LANGUAGE": "en"}
 
 
+_FIXTURE_WORKERS = {"OPENBLAS_NUM_THREADS": "4", "MKL_NUM_THREADS": "1", "OMP_NUM_THREADS": "2"}
+
+
+def _check_fixture_versions(oracle: Mapping[str, Any]) -> None:
+    if oracle["survival"] != "3.8.12":
+        raise ProvenanceError(
+            f"exact fixture regeneration requires survival 3.8.12, found {oracle['survival']}"
+        )
+
+
 def _child_environment(r_lib: Path | None) -> dict[str, str]:
-    """The environment of the R child processes: the caller's, with the locale pinned."""
+    """The environment of the R child processes: the caller's, with locale and numerical workers pinned."""
     env = os.environ.copy()
     env.update(_PINNED_LOCALE)
+    env.update(_FIXTURE_WORKERS)
     if r_lib is not None:
         env["R_LIBS"] = os.fspath(r_lib.resolve())
     return env
@@ -813,6 +822,7 @@ def execute_provenance_check(
     initial_tree_hash = _tree_hash(initial_snapshot)
     env = _child_environment(r_lib)
     oracle = _oracle_versions(rscript, env, repo, generator_r_packages(inventory.scripts))
+    _check_fixture_versions(oracle)
 
     pass_records: list[dict[str, Any]] = []
     expected_ownership: dict[str, set[str]] | None = None
@@ -875,6 +885,7 @@ def execute_provenance_check(
         "repo": os.fspath(repo),
         "oracle": oracle,
         "locale": {name: env[name] for name in _PINNED_LOCALE},
+        "startup_workers": dict(_FIXTURE_WORKERS),
         "script_count": len(inventory.scripts),
         "writer_count": len(inventory.writers),
         "helper_count": len(inventory.helpers),

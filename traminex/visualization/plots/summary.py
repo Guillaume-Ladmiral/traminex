@@ -92,15 +92,19 @@ def seqmtplot(
     L = x.data.shape[1]
     # R plot.stslist.meant: df = nbseq - 1 where nbseq is seqmeant's weighted
     # case count (sum of weights), not the raw number of rows.
-    if weighted and x.weights is not None:
-        n = float(np.sum(x.weights))
-    else:
-        n = float(x.nseq)
+    n = df.attrs["nbseq"]
 
     cm = ensure_cmap(x, cpal)
+    # The missing bar takes the palette's entry for nr: a user list's entry after the
+    # real states, else missing_color, as every renderer (reviewer item G10-05).
+    missing_bar = (
+        _state_color(cm, int(x.nr_code))
+        if x.nr_code is not None and int(x.nr_code) < cm.N
+        else x.missing_color
+    )
     colors = [
         (
-            x.missing_color
+            missing_bar
             if include_missing and i == K - 1
             else _state_color(cm, x.alphabet.index(s) if s in x.alphabet else i)
         )
@@ -217,7 +221,7 @@ def seqmsplot(
 
 def _subset_stslist(x, rows):
     """A new STSList holding only ``rows`` of ``x`` (for grouped series)."""
-    from ...sequences import STSList, _remap_issues
+    from ...sequences import STSList, _remap_issues, _selected_sequence_ids
 
     row_indices = np.atleast_1d(np.arange(x.nseq)[rows])
     return STSList(
@@ -234,7 +238,7 @@ def _subset_stslist(x, rows):
         void_code=x.void_code,
         weights=None if x.weights is None else x.weights[rows],
         start=x.start,
-        ids=None if x.ids is None else [x.ids[int(i)] for i in row_indices],
+        ids=_selected_sequence_ids(x.ids, row_indices),
         missing_color=x.missing_color,
         issues=_remap_issues(x.issues, row_indices),
     )

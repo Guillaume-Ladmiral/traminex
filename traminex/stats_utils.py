@@ -13,8 +13,9 @@ import pandas as pd
 
 from ._categorical_order import r_character_order, stable_sorted_unique
 from ._deprecated import _caller_stacklevel
-from ._rformat import r_as_character
-from .sequences import STSList, _require_stslist, alphabet
+from ._rformat import r_as_character, r_round, r_state_argument
+from ._rsum import r_group_sums, r_sum
+from .sequences import STSList, _integral_argument, _require_stslist, _weight_sum_dtype, alphabet
 
 
 def _group_p_factor_label(value: object) -> str:
@@ -30,10 +31,29 @@ def _group_p_percent_label(value: float) -> str:
         return "Inf"
     if np.isneginf(value):
         return "-Inf"
-    rounded = float(np.round(value, 1))
+    rounded = r_round(value, 1)  # R's round(), not NumPy's (TX-INT-20261122-074)
     if rounded == 0:
         rounded = 0.0
     return f"{rounded:.1f}".removesuffix(".0")
+
+
+def _group_p_masses(codes: np.ndarray, weights: np.ndarray, nlevels: int):
+    """Keep the R sum order normally and exact signed group totals at extreme scales."""
+    if (
+        not np.isfinite(weights).all()
+        or _weight_sum_dtype(np.abs(weights), len(weights)) == np.float64
+    ):
+        counts = r_group_sums(codes, weights, nlevels)
+        return counts, r_sum(counts)
+
+    # Every finite binary64 weight is an integer multiple of a power of two.
+    # The common unit cancels from the percentage, including for signed inputs.
+    ratios = [float(weight).as_integer_ratio() for weight in weights]
+    common_denominator = max(denominator for _, denominator in ratios)
+    units = [0] * nlevels
+    for code, (numerator, denominator) in zip(codes, ratios, strict=True):
+        units[code] += numerator * (common_denominator // denominator)
+    return np.asarray(units, dtype=np.longdouble), np.longdouble(sum(units))
 
 
 def group_p(group: Sequence[object], weights: Sequence[float] | None = None) -> pd.Categorical:
@@ -60,16 +80,17 @@ def group_p(group: Sequence[object], weights: Sequence[float] | None = None) -> 
         if resolved_weights.ndim != 1 or resolved_weights.shape[0] != len(factor):
             raise ValueError("weights must have the same length as group")
 
-    counts: np.ndarray = np.zeros(len(factor.categories), dtype=float)
+    # R: round(100 * prop.table(xtabs(weights ~ group)), 1). Each group's sum and
+    # the total are R's long-double sums in data order, and the proportion comes
+    # before the product (TX-INT-20261122-074).
     valid = codes >= 0
-    np.add.at(counts, codes[valid], resolved_weights[valid])
-    total = float(counts.sum())
+    counts, total = _group_p_masses(codes[valid], resolved_weights[valid], len(factor.categories))
     if np.isnan(resolved_weights[valid]).any():
         percentages = ["NA"] * len(counts)
     else:
         with np.errstate(divide="ignore", invalid="ignore"):
-            raw_percentages = 100.0 * counts / total
-        percentages = [_group_p_percent_label(value) for value in raw_percentages]
+            raw_percentages = 100.0 * (counts / total)
+        percentages = [_group_p_percent_label(float(value)) for value in raw_percentages]
 
     levels = [
         f"{_group_p_factor_label(level)} ({percentage}%)"
@@ -455,6 +476,16 @@ def _translate_seqindic_args(
     return translated
 
 
+def _seqindic_requested(indic: str | Sequence[str]) -> list[str]:
+    """R's ``indic`` after its renaming of visit, inpos and prec2, without "Develop".
+
+    R drops "Develop" silently (seqindic.R:21; TX-INT-20261122-075).
+    """
+    names = [indic] if isinstance(indic, str) else list(indic)
+    aliases = {"visit": "visited", "inpos": "integr", "prec2": "insec"}
+    return [aliases.get(name, name) for name in names if name != "Develop"]
+
+
 @_require_stslist
 def seqindic(
     x: STSList,
@@ -525,9 +556,7 @@ def seqindic(
         "binary": list(_SEQINDIC_BINARY),
         "ranked": list(_SEQINDIC_RANKED),
     }
-    indicators = [indic] if isinstance(indic, str) else list(indic)
-    aliases = {"visit": "visited", "inpos": "integr", "prec2": "insec"}
-    indicators = [aliases.get(name, name) for name in indicators]
+    indicators = _seqindic_requested(indic)
     valid = set(_SEQINDIC_COLUMN_ORDER) | set(groups) | {"all"}
     invalid = [name for name in indicators if name not in valid]
     if invalid:
@@ -861,6 +890,7 @@ def seqindic_dyn(
         raise ValueError("Bad indic value, group name not supported!")
     if not isinstance(silent_indic, (bool, np.bool_)):
         raise TypeError("silent_indic must be a boolean")
+    wstep = _integral_argument(wstep, "wstep")  # 2.0 is 2; 2.5, which R truncates, is refused (075)
     if wstep < 1:
         raise ValueError("wstep must be a strictly positive integer")
     if window_size <= 0:
@@ -988,8 +1018,9 @@ class SeqTrateResult:
         return self.values.ndim
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
-        out = np.asarray(self.values, dtype=dtype)
-        return out.copy() if copy is True else out
+        if copy is None:
+            return np.asarray(self.values, dtype=dtype)
+        return np.array(self.values, dtype=dtype, copy=copy)
 
     def __getitem__(self, key):
         return self.values[key]
@@ -1007,7 +1038,7 @@ def _seqtrate_states(
     elif isinstance(sel_states, str):
         labels = [sel_states]
     else:
-        labels = [str(label) for label in sel_states]
+        labels = [r_state_argument(label) for label in sel_states]  # 1.0 as "1", as R
 
     # R appends nr even when it is absent from the data (and even when the user
     # already selected it), so do not de-duplicate this list.
@@ -1032,11 +1063,13 @@ def _seqtrate_accumulate(
     *,
     include_missing: bool,
     count: bool,
+    output_dtype: type = float,
 ) -> np.ndarray:
     """Accumulate one stationary matrix using TraMineR's exact denominator."""
     nstates = len(state_codes)
-    numerators: np.ndarray = np.zeros((nstates, nstates), dtype=float)
-    denominators: np.ndarray = np.zeros(nstates, dtype=float)
+    dtype = np.result_type(output_dtype, _weight_sum_dtype(weights, x.nseq * origins.size)).type
+    numerators: np.ndarray = np.zeros((nstates, nstates), dtype=dtype)
+    denominators: np.ndarray = np.zeros(nstates, dtype=dtype)
 
     source = x.data[:, origins]
     target = x.data[:, destinations]
@@ -1045,14 +1078,14 @@ def _seqtrate_accumulate(
         eligible_target &= target != x.void_code
     if not include_missing and x.nr_code is not None:
         eligible_target &= target != x.nr_code
-    row_weights = np.asarray(weights, dtype=float)
+    row_weights = np.asarray(weights, dtype=dtype)
 
-    def _in_row_order(per_row_counts: np.ndarray) -> float:
+    def _in_row_order(per_row_counts: np.ndarray):
         # Weighted per-row counts summed row by row from 0.0, exactly as the
         # former per-row loop did: np.add.accumulate is sequential (np.sum is
         # pairwise), so the result is bit-identical (audit S3-18).
         terms = np.concatenate(([0.0], row_weights * per_row_counts.astype(float)))
-        return float(np.add.accumulate(terms)[-1])
+        return np.add.accumulate(terms)[-1]
 
     target_matches = {code: target == code for code in state_codes if code is not None}
     for source_index, source_code in enumerate(state_codes):
@@ -1077,13 +1110,14 @@ def _seqtrate_accumulate(
         # This differs from returning the raw numerator when the caller selects
         # a missing/void target that is excluded from the denominator.
         numerators[denominators == 0, :] = 0
-        return numerators
+        with np.errstate(over="ignore"):
+            return numerators.astype(output_dtype, copy=False)
     return np.divide(
         numerators,
         denominators[:, None],
         out=np.zeros_like(numerators),
         where=denominators[:, None] != 0,
-    )
+    ).astype(output_dtype, copy=False)
 
 
 def seqtrate(
@@ -1106,6 +1140,8 @@ def seqtrate(
     from ``sel_states``), excludes structural void always, and excludes missing
     destinations unless ``include_missing``.  Consequently a selected subset's
     probability rows need not sum to one.  Empty source rows are exactly zero.
+    Absolute counts outside the float64 range return positive infinity. Relative
+    probabilities are computed before conversion to float64.
 
     ``statl`` is R's deprecated spelling for ``sel_states``.  Negative lag is
     supported for stationary output; TraMineR 2.2-14 refuses it for time-varying

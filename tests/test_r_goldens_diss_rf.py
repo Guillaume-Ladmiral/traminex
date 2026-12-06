@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from dissrf_weighted_total import corrected_statistics
 from r_goldens_utils import R_GOLDEN_ATOL, load_golden, load_golden_lines
 
 from traminex import seqdef, seqrf
@@ -38,9 +39,10 @@ def test_dissrf_prop_matches_live_r(tag, weighted):
         rf["medoids"], load_golden(f"dissrf_{tag}_medoids").ravel().astype(int)
     )
     stats = np.array([rf["R2"], rf["Fstat"], rf["pvalue"]], dtype=float)
-    np.testing.assert_allclose(
-        stats, load_golden(f"dissrf_{tag}_stats").ravel(), rtol=0, atol=R_GOLDEN_ATOL
-    )
+    expected_stats = load_golden(f"dissrf_{tag}_stats").ravel()
+    if weighted:  # TX-INT-20261122-023: traminex weights R2's total (R's residual, R's R2)
+        expected_stats = corrected_statistics(expected_stats, D, w, k=3)
+    np.testing.assert_allclose(stats, expected_stats, rtol=0, atol=R_GOLDEN_ATOL)
     np.testing.assert_allclose(
         rf["heights"], load_golden(f"dissrf_{tag}_heights").ravel(), rtol=0, atol=R_GOLDEN_ATOL
     )
@@ -221,7 +223,15 @@ def _run_d_case(config):
         kwargs["random_state"] = config["seed"]
     if config.get("default_mds"):
         kwargs.pop("sortv")
-    return dissrf(D, **kwargs)
+    out = dissrf(D, **kwargs)
+    out["_test_inputs"] = {
+        "D": D,
+        "weights": weights,
+        "k": kwargs["k"],
+        "squared": kwargs["squared"],
+        "pow": kwargs["pow"],
+    }
+    return out
 
 
 def _run_s_case(config):
@@ -251,7 +261,17 @@ def _run_s_case(config):
         kwargs["random_state"] = config["seed"]
     if config.get("default_mds"):
         kwargs.pop("sortv")
-    return seqrf(x, D, **kwargs)
+    out = seqrf(x, D, **kwargs)
+    # seqrf uses weights only when weighted: the explicit ones, else the object's.
+    used = None if not kwargs["weighted"] else (weights if weights is not None else x.weights)
+    out["rf"]["_test_inputs"] = {
+        "D": D,
+        "weights": used,
+        "k": kwargs["k"],
+        "squared": kwargs["squared"],
+        "pow": kwargs["pow"],
+    }
+    return out
 
 
 def _assert_exact_rf(out, rows):
@@ -267,9 +287,21 @@ def _assert_exact_rf(out, rows):
         assert len(out[key]) == len(expected)
         for actual, wanted in zip(out[key], expected):
             np.testing.assert_allclose(actual, wanted, rtol=0, atol=R_GOLDEN_ATOL)
+    expected_stats = _vector(rows, "statistic")
+    inputs = out.get("_test_inputs")
+    if inputs is not None and inputs["weights"] is not None and inputs["k"] > 1:
+        # TX-INT-20261122-023: traminex weights R2's total; derived from R's own R2.
+        expected_stats = corrected_statistics(
+            expected_stats,
+            inputs["D"],
+            inputs["weights"],
+            k=inputs["k"],
+            squared=inputs["squared"],
+            pow=inputs["pow"],
+        )
     np.testing.assert_allclose(
         [out["R2"], out["Fstat"], out["pvalue"]],
-        _vector(rows, "statistic"),
+        expected_stats,
         rtol=0,
         atol=R_GOLDEN_ATOL,
         equal_nan=True,

@@ -10,6 +10,7 @@ is pinned to live TraMineR 2.2-14 / TraMineRextras 0.6.9 goldens.
 
 from __future__ import annotations
 
+import datetime
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ from .._deprecated import MISSING, resolve_deprecated_alias
 from .._rformat import r_as_character
 from ..sequences import STSList, _require_stslist
 from . import _engine
-from ._helpers import _ReadOnlyList
+from ._helpers import _read_only_time, _ReadOnlyList
 
 
 @_require_stslist
@@ -354,10 +355,10 @@ class SeqElist:
         # write would change what the flat-view helpers see but not what the
         # engine reads (2026-09-22 audit S5-05). Copies, so the caller's
         # vectors stay writable.
-        self._flat_id = _ReadOnlyList(flat_id)
+        self._flat_id = tuple(flat_id)
         self._flat_time = np.array(flat_time)
         self._flat_time.flags.writeable = False
-        self._flat_label = _ReadOnlyList(flat_label)
+        self._flat_label = tuple(flat_label)
         # Flat-row positions of each sequence's events, set by the constructors
         # in this package; None falls back to matching runs of equal id text.
         self._flat_groups: Optional[List[List[int]]] = None
@@ -386,15 +387,15 @@ class SeqElist:
 
     @property
     def id(self) -> List[str]:
-        return self._flat_id
+        return _ReadOnlyList(self._flat_id)
 
     @property
     def time(self) -> np.ndarray:
-        return self._flat_time
+        return _read_only_time(self._flat_time)
 
     @property
     def label(self) -> List[str]:
-        return self._flat_label
+        return _ReadOnlyList(self._flat_label)
 
     @property
     def weights(self) -> np.ndarray:
@@ -403,8 +404,9 @@ class SeqElist:
 
     @weights.setter
     def weights(self, value) -> None:
-        # R compares length(value): a single number is a length-1 vector (S5-10).
-        arr = np.atleast_1d(np.asarray(value, dtype=float))
+        # R compares length(value): a single number is a length-1 vector (S5-10), and a
+        # matrix is read by all its values (reviewer item G8-07).
+        arr = np.ravel(np.asarray(value, dtype=float))
         if len(arr) != len(self.sequences):
             raise ValueError("eseq and weights should be of the same size.")
         for s, w in zip(self.sequences, arr):
@@ -417,8 +419,9 @@ class SeqElist:
 
     @lengths.setter
     def lengths(self, value) -> None:
-        # R compares length(value): a single number is a length-1 vector (S5-10).
-        arr = np.atleast_1d(np.asarray(value, dtype=float))
+        # R compares length(value): a single number is a length-1 vector (S5-10), and a
+        # matrix is read by all its values (reviewer item G8-07).
+        arr = np.ravel(np.asarray(value, dtype=float))
         if len(arr) != len(self.sequences):
             raise ValueError("eseq and len should be of the same size.")
         for s, v in zip(self.sequences, arr):
@@ -477,6 +480,43 @@ def _event_label(value: object) -> str:
     """An event value as R's ``factor(event)`` level (``as.character``: 1e+05, TRUE)."""
     text = r_as_character(value)
     return "NA" if text is None else text
+
+
+def _timestamp_numbers(timestamp: object, time_series: pd.Series) -> np.ndarray:
+    """``seqecreate``'s timestamps as R's ``as.double`` of them (TX-INT-20261122-019).
+
+    Numbers pass through. Dates (``datetime.date``, day-precision ``datetime64``) give
+    R's ``as.double`` of a ``Date``: days since 1970-01-01. A date-time (a pandas
+    ``Timestamp``, ``datetime64`` finer than a day, ``datetime.datetime``) is refused:
+    R would take seconds for a ``POSIXct`` but days for a ``Date``, a pandas date-time
+    could stand for either, and a naive one has no unambiguous instant, so traminex does
+    not choose a unit silently (it had passed int64 nanoseconds on).
+    """
+    raw = np.asarray(timestamp) if not isinstance(timestamp, pd.Series) else None
+    if raw is not None and raw.dtype.kind == "M":
+        unit = np.datetime_data(raw.dtype)[0]
+        if unit in ("Y", "M", "W", "D"):
+            return raw.astype("datetime64[D]").astype(np.int64).astype(float)
+        raise TypeError(_DATE_TIME_REFUSAL)
+    values = time_series.tolist() if time_series.dtype == object else None
+    if pd.api.types.is_datetime64_any_dtype(time_series) or (
+        values is not None and any(isinstance(value, datetime.datetime) for value in values)
+    ):
+        raise TypeError(_DATE_TIME_REFUSAL)
+    if values is not None and values and all(isinstance(value, datetime.date) for value in values):
+        epoch = datetime.date(1970, 1, 1)
+        return np.asarray([(value - epoch).days for value in values], dtype=float)
+    try:
+        return pd.to_numeric(time_series, errors="raise").to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError("timestamp values must be numeric") from None
+
+
+_DATE_TIME_REFUSAL = (
+    "timestamp holds date-times; seqecreate takes numbers, or dates as days since "
+    "1970-01-01 as R's as.double of a Date gives them. Convert date-times first, for "
+    "example (ts - pd.Timestamp('1970-01-01')).dt.days for days"
+)
 
 
 def seqecreate(
@@ -581,10 +621,7 @@ def seqecreate(
     if id_series.isna().any() or time_series.isna().any() or event_series.isna().any():
         raise ValueError(" [!] Missing values not supported")
 
-    try:
-        times_num = pd.to_numeric(time_series, errors="raise").to_numpy(dtype=float)
-    except (TypeError, ValueError):
-        raise ValueError("timestamp values must be numeric") from None
+    times_num = _timestamp_numbers(timestamp, time_series)
 
     if isinstance(event_series.dtype, pd.CategoricalDtype):
         event_factor = event_series.array

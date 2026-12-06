@@ -151,3 +151,14 @@ def test_pairwise_between_sets_ragged_rows_keep_rectangular_semantics():
     )
 
     np.testing.assert_array_equal(actual, np.array([[1.0, 2.0], [2.0, 3.0]]))
+
+
+def test_pairwise_deduplication_keeps_all_distances_when_rows_are_unique():
+    rows = np.array([[0, 0, 0, 0], [1, 0, 1, 0], [1, 1, 1, 0], [1, 1, 1, 1]])
+
+    # Four cells per sequence, with longest common subsequences of lengths
+    # 2, 1, 0, 3, 2, 3 in the upper triangle.
+    expected = [[0, 4, 6, 8], [4, 0, 2, 4], [6, 2, 0, 2], [8, 4, 2, 0]]
+    np.testing.assert_array_equal(
+        distances.pairwise(rows, method="LCS", deduplicate=True), expected
+    )

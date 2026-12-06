@@ -55,10 +55,39 @@ def _leaf_ids(root: Any) -> np.ndarray:
     return result
 
 
-def _split_side_labels(split: Any, varname: str, collapse: str) -> tuple[str, str]:
-    """Render the left and right predicates of one fitted split."""
+def _rule_threshold(split: Any) -> str:
+    """A threshold text that reproduces a numeric split's partition.
+
+    R prints ``format(breaks, digits = 5)`` (disstree.R:63-70), and its ``breaks``
+    is the 15-digit text of the left level read back, so a break of 1/3 prints
+    0.33333 and the rules send every case left (TX-INT-20261122-008). R's text is
+    kept whenever it lies between the left group's largest value and the right
+    group's smallest; otherwise the fewest digits of the largest left value that do.
+    """
+    text = _r_format(float(split.breaks), 5)
+    bounds = (getattr(split, "info", None) or {}).get("_rule_bounds")
+    if bounds is None:
+        return text
+    low, high = bounds
+    if low <= float(text) < high:
+        return text
+    for digits in range(6, 18):
+        text = r_number_text(low, digits)
+        if low <= float(text) < high:
+            return text
+    return repr(low)
+
+
+def _split_side_labels(
+    split: Any, varname: str, collapse: str, precise: bool = False
+) -> tuple[str, str]:
+    """Render the left and right predicates of one fitted split.
+
+    ``precise`` (the rules) prints a threshold that reproduces the partition;
+    the labels keep R's 5-digit display.
+    """
     if split.breaks is not None:
-        threshold = _r_format(float(split.breaks), 5)
+        threshold = _rule_threshold(split) if precise else _r_format(float(split.breaks), 5)
         sides = [f"{varname} <= {threshold}", f"{varname} > {threshold}"]
     else:
         labels = list(split.labels or [])
@@ -75,7 +104,7 @@ def _split_side_labels(split: Any, varname: str, collapse: str) -> tuple[str, st
     return sides[0], sides[1]
 
 
-def _leaf_label_map(tree: Any, collapse: str) -> dict[int, Optional[str]]:
+def _leaf_label_map(tree: Any, collapse: str, precise: bool = False) -> dict[int, Optional[str]]:
     """Build path labels for every terminal node with an iterative DFS.
 
     A root-only tree has no path: R labels its leaf ``NA`` (``None``).
@@ -94,7 +123,7 @@ def _leaf_label_map(tree: Any, collapse: str) -> dict[int, Optional[str]]:
         if split is None:
             raise ValueError("non-terminal tree node has no split")
         varname = str(columns[int(split.varindex)])
-        left_label, right_label = _split_side_labels(split, varname, collapse)
+        left_label, right_label = _split_side_labels(split, varname, collapse, precise)
         stack.append((node.kids[1], (*path, right_label)))
         stack.append((node.kids[0], (*path, left_label)))
     return mapping
@@ -109,7 +138,9 @@ def disstreeleaf(tree: Any, label: bool = False, collapse: str = ", ") -> np.nda
     return np.asarray([labels[int(node_id)] for node_id in ids], dtype=object)
 
 
-def _leaf_labels_in_r_level_order(tree: Any, collapse: str) -> List[Optional[str]]:
+def _leaf_labels_in_r_level_order(
+    tree: Any, collapse: str, precise: bool = False
+) -> List[Optional[str]]:
     """Terminal-path labels in R's factor-level order.
 
     ``disstree.R`` labels each node when its parent is expanded (both kids
@@ -117,7 +148,7 @@ def _leaf_labels_in_r_level_order(tree: Any, collapse: str) -> List[Optional[str
     that level order, so the rule order is this insertion order restricted to
     the terminal nodes -- not a lexicographic sort.
     """
-    labels = _leaf_label_map(tree, collapse)
+    labels = _leaf_label_map(tree, collapse, precise)
     order: list[int] = []
     stack: list[Any] = [tree.root]
     while stack:
@@ -138,9 +169,12 @@ def disstree_get_rules(tree: Any, collapse: str = "; ") -> List[Optional[str]]:
     """Return terminal-path labels in R's level order as R condition syntax.
 
     A root-only tree gives R's one ``NA`` rule, ``[None]``, which assigns no profile.
+    A numeric threshold is R's 5-digit text unless that text would misplace a case;
+    then it has the fewest digits that reproduce the fitted partition
+    (TX-INT-20261122-008, a recorded correction of R).
     """
     rules: list[Optional[str]] = []
-    for label in _leaf_labels_in_r_level_order(tree, collapse):
+    for label in _leaf_labels_in_r_level_order(tree, collapse, precise=True):
         if label is None:
             rules.append(None)
             continue

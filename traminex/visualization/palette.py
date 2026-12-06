@@ -3,6 +3,7 @@ from __future__ import annotations
 import warnings
 
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.colors import Colormap, ListedColormap, Normalize, is_color_like, to_rgba
 
 
@@ -40,7 +41,8 @@ def ensure_cmap(x, cmap):
     state; the missing state takes the entry after the real states, else the
     object's ``missing_color``, and void is white, as in R; a list shorter than
     the real states, which R's Rd does not allow, is recycled over them so that
-    each state keeps one colour), or a matplotlib colormap or its name, which is
+    each state keeps one colour; a ``ListedColormap`` with one colour per real
+    state is read as that list), or a matplotlib colormap or its name, which is
     sampled at the centres of ``len(x.alphabet)`` equal bands -- the colours
     ``_state_code_norm`` gives the index plot. Every renderer therefore draws a
     state in the same colour; a named colormap used to hand the bar renderers
@@ -61,7 +63,16 @@ def ensure_cmap(x, cmap):
         base = plt.get_cmap("tab20")
         colors = [base(i % base.N) for i in range(len(x.alphabet))]
         return ListedColormap(colors)
-    if isinstance(cmap, str):
+    real_count = len(x.alphabet) - sum(
+        code is not None and 0 <= int(code) < len(x.alphabet)
+        for code in (getattr(x, "nr_code", None), getattr(x, "void_code", None))
+    )
+    if isinstance(cmap, ListedColormap) and cmap.N == real_count:
+        # A ListedColormap with one colour per real state is a list of colours: entry
+        # k colours state k, as a colour list does; sampling it over the alphabet,
+        # markers included, gave two states one colour (TX-INT-20261122-029).
+        cmap = [tuple(rgba) for rgba in cmap(np.arange(cmap.N))]
+    elif isinstance(cmap, str):
         if is_color_like(cmap):
             return ListedColormap([to_rgba(cmap)])
         cmap = plt.get_cmap(cmap)

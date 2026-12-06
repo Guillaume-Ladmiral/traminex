@@ -86,6 +86,17 @@ because a negation cannot reach into an excluded directory and `git add` refuses
 ignored path. `scripts/check_docs_consistency.py` rejects an active document that cites an
 untracked path under `reports/audit/<run>/`.
 
+Report the verified repair, broader audit scope, and adoption status separately.
+Group remaining coverage coordinates by the behavior a caller could observe.
+Keep the coordinates in the evidence and put a group on the active work list
+when a concrete input and its possible effect can be stated. Use a shared
+behavioral check when it can establish the result for several coordinates.
+
+Base adoption blockers on reproduced failures or concrete integration
+constraints. Retain an unresolved claim about past records as historical
+provenance. Reopen it when the relevant dated records become available or a
+current decision depends on it.
+
 ## Generated Artifacts
 
 Do not treat generated docs as source files:

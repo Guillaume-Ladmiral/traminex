@@ -37,7 +37,8 @@ def test_canonical_form_keeps_real_and_missing_cells_apart() -> None:
 
 
 def test_an_unused_slot_named_like_the_marker_is_still_merged() -> None:
-    # No cell uses slot 1, so the external nr folds into it (the group_compare case).
+    # No cell uses slot 1, so the external nr folds into it, as seqdef reads such an entry
+    # (TX-INT-20261122-055; tests/test_alphabet_entry_named_like_marker.py).
     x = STSList(data=np.array([[0, 2], [0, 0]]), alphabet=["A", "*"], nr="*", nr_code=2)
     canonical = x._canonicalized()
     assert canonical.alphabet == ["A", "*"]

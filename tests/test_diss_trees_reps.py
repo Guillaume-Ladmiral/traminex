@@ -283,9 +283,19 @@ def test_a_tree_predictor_merges_levels_as_r() -> None:
 
 
 def test_a_numeric_break_is_read_back_from_its_level_text() -> None:
-    tree = tx.disstree(D20, pd.DataFrame({"x": _numbers("tree_third", "x")}), R=1, min_size=2)
+    x = _numbers("tree_third", "x")
+    tree = tx.disstree(D20, pd.DataFrame({"x": x}), R=1, min_size=2)
     assert tree.root.split.breaks == _numbers("tree_third", "breaks")[0]
-    assert tx.disstree_get_rules(tree) == _texts("tree_third", "rules")
+    # TX-INT-20261122-008: R's rules print that break with 5 digits and misplace cases of the
+    # left leaf; traminex's rules reproduce the fitted partition instead.
+    leaves = tx.disstreeleaf(tree).tolist()
+
+    def reproduces(rules) -> bool:
+        assigned = tx.disstree_assign(rules, pd.DataFrame({"x": x})).tolist()
+        return len(set(zip(assigned, leaves))) == len(set(leaves)) == len(set(assigned))
+
+    assert not reproduces(_texts("tree_third", "rules"))
+    assert reproduces(tx.disstree_get_rules(tree))
 
 
 # TX-AUD-20261019-047: a root-only tree (max_depth 1) has R's NA leaf labels and one NA rule, which assigns no profile.
@@ -423,7 +433,12 @@ def test_dissrf_medoids_break_ties_as_r(mvad, case: str) -> None:
         sortv=np.arange(1, diss.shape[0] + 1),
     )
     assert [int(v) + 1 for v in result["medoids"]] == [int(v) for v in _numbers(case, "medoids")]
-    np.testing.assert_allclose(result["R2"], _numbers(case, "R2")[0], rtol=1e-12)
+    expected_r2 = _numbers(case, "R2")[0]
+    if case == "rf_weighted":  # TX-INT-20261122-023: traminex weights R2's total
+        from dissrf_weighted_total import corrected_statistics
+
+        expected_r2 = corrected_statistics([expected_r2], diss, weights, k=10)[0]
+    np.testing.assert_allclose(result["R2"], expected_r2, rtol=1e-12)
 
 
 # The controls of dissrf's former near-tie tolerance (np.isclose, rtol and atol 1e-12): R takes the exact first minimum,

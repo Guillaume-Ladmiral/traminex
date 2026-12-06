@@ -20,7 +20,8 @@ import math
 import re
 import warnings
 from dataclasses import dataclass, replace
-from typing import List, Optional, Union
+from fractions import Fraction
+from typing import List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -29,6 +30,7 @@ from .._categorical_order import r_character_rank, stable_sorted_unique
 from .._deprecated import MISSING, resolve_deprecated_alias
 from .._rformat import r_as_character
 from .._rsum import r_sum as _r_sum
+from ..sequences import _weight_sum_dtype
 from . import _engine
 from ._object import SeqElist, is_seqelist
 
@@ -352,14 +354,20 @@ def seqefsub(
         # seqefsub.R:26-28 (2026-09-22 audit S5-09); mining still proceeds.
         warnings.warn(" [!] count method 6 is only for internal use.", UserWarning, stacklevel=2)
 
-    orig_w = [float(s.weight) for s in eseq.sequences]
-    n = len(eseq.sequences)
-    if weighted:
-        use_w = orig_w
-        totseq = float(sum(orig_w))
-    else:
-        use_w = [1.0] * n
-        totseq = float(n)
+    use_w = [float(s.weight) if weighted else 1.0 for s in eseq.sequences]
+    weights = np.asarray(use_w, dtype=float)
+    # A single trajectory can contribute many occurrences of the same pattern.
+    # Keep a wide count as well as a wide denominator when that product may overflow.
+    dtype = _weight_sum_dtype(weights, len(use_w))
+    positive = weights[weights > 0]
+    if positive.size and (
+        positive.max() > np.sqrt(np.finfo(float).max)
+        or positive.min() < positive.max() * (np.finfo(float).eps * len(weights))
+    ):
+        dtype = np.longdouble
+    if dtype is np.longdouble:
+        use_w = weights.astype(dtype).tolist()
+    totseq = sum(use_w)
 
     if str_subseq is not None:
         # Specific (not frequent) subsequences: no mining. Build them from their
@@ -367,17 +375,27 @@ def seqefsub(
         # Support = (sum_i w_i*COBJ-count)/totseq, in the GIVEN order (no reorder).
         return _seqefsub_str(eseq, str_subseq, constraint, use_w, totseq)
 
+    threshold = min_support if min_support is not None else pmin_support
+    if threshold is None:
+        raise ValueError(
+            " [!] You should specify a minimum support through min_support or "
+            "pmin_support argument"
+        )
+    # Exact comparisons distinguish w from (2*w + 1)/2 even when the displayed
+    # support rounds to one half. The ordinary path keeps the R double arithmetic.
+    mining_weights: Sequence[float | Fraction]
+    if dtype is np.longdouble:
+        mining_weights = [Fraction(float(w)) for w in use_w]
+        minimum = Fraction(float(threshold)) if math.isfinite(threshold) else threshold
+    else:
+        mining_weights = use_w
+        minimum = float(threshold)
     if min_support is None:
-        if pmin_support is None:
-            raise ValueError(
-                " [!] You should specify a minimum support through min_support or "
-                "pmin_support argument"
-            )
-        min_support = float(pmin_support) * float(sum(use_w))
+        minimum *= sum(mining_weights)
 
     eng = [_engine.eseq_to_engine(s) for s in eseq.sequences]
-    for s_eng, w in zip(eng, use_w):
-        s_eng.weight = w
+    for s_eng, weight in zip(eng, mining_weights):
+        s_eng.weight = weight
 
     supports, counts, subseqs = _engine.tmrfindsubsequences(
         eng,
@@ -387,19 +405,40 @@ def seqefsub(
         constraint.age_max,
         constraint.age_max_end,
         constraint.count_method,
-        float(min_support),
+        minimum,
         int(max_k),
     )
 
     # Order by Count descending, ties keeping enumeration order (R order(decreasing=TRUE)).
-    counts_arr = np.asarray(counts, dtype=float)
+    counts_arr = np.asarray(counts, dtype=object if dtype is np.longdouble else float)
     order = np.argsort(-counts_arr, kind="stable")
     sub_ord = [subseqs[i] for i in order]
-    support_ord = np.asarray(supports, dtype=float)[order]
-    count_ord = counts_arr[order]
+    support_ord = _mining_values(supports, dtype)[order]
+    count_ord = _mining_values(counts, dtype)[order]
     data = pd.DataFrame({"Support": support_ord / totseq, "Count": count_ord})
 
     return SubSeqElist(eseq, constraint, sub_ord, data, type="frequent", count_total=totseq)
+
+
+def _mining_values(values, dtype):
+    """Convert exact extreme masses without narrowing them through binary64."""
+    if dtype is np.longdouble:
+        return np.array(
+            [
+                (
+                    np.longdouble(v.numerator) / np.longdouble(v.denominator)
+                    if isinstance(v, Fraction)
+                    else v
+                )
+                for v in values
+            ],
+            dtype=dtype,
+        )
+    return np.asarray(values, dtype=float)
+
+
+_TRANSITION_SPLIT = re.compile(r"\)\s*-\s*\(")
+_EVENT_SPLIT = re.compile(",")
 
 
 def _seqecreatesub(str_subseq: List[str], eseq) -> List["_engine._Sequence"]:
@@ -411,16 +450,20 @@ def _seqecreatesub(str_subseq: List[str], eseq) -> List["_engine._Sequence"]:
     ambiguous token is an error), the group index is the timestamp, and the events are
     sorted by ``(time, code)`` -- exactly ``seqecreate.R::seqecreatesub``.
     """
+    from ..seqformat import _r_strsplit_pattern
+
     codebase = list(eseq.dictionary)
     objs: List[_engine._Sequence] = []
-    for label in str_subseq:
-        inner = re.sub(r"^\(|\)$", "", str(label).strip())
-        groups = re.split(r"\)\s*-\s*\(", inner)
+    # R splits the text as given (no outer trimming) and strsplit drops a trailing empty
+    # piece, so "(a,)" is (a) and " (a)" is refused, as in R (reviewer item G8-05).
+    for label in [str_subseq] if isinstance(str_subseq, str) else str_subseq:
+        pieces = _r_strsplit_pattern(str(label), _TRANSITION_SPLIT)
+        groups = [re.sub(r"^\(|\)$", "", piece) for piece in pieces]
         timestamps: List[float] = []
         codes: List[int] = []
         tindex = 1
         for grp in groups:
-            for tok in grp.split(","):
+            for tok in _r_strsplit_pattern(grp, _EVENT_SPLIT):
                 tok = tok.strip()
                 matches = [k for k, c in enumerate(codebase) if c == tok]
                 if len(matches) != 1:
@@ -454,7 +497,7 @@ def _seqefsub_str(eseq, str_subseq, constraint, use_w, totseq) -> SubSeqElist:
     """seqefsub for user-specified subsequences (R ``seqefsub`` str.subseq branch)."""
     subseq_objs = _seqecreatesub(str_subseq, eseq)
     ret = SubSeqElist(eseq, constraint, subseq_objs, pd.DataFrame(), type="user")
-    w = np.asarray(use_w, dtype=float)
+    w = np.asarray(use_w)
     # Count under the user constraint's count method; Support numerator under COBJ (=1).
     m_count = seqeapplysub(ret, constraint=constraint).to_numpy()
     m_support = seqeapplysub(ret, constraint=replace(constraint, count_method=1)).to_numpy()
@@ -644,14 +687,16 @@ def seqerules(fsubseq: SubSeqElist, sortv: Optional[str] = None, decreasing: boo
     pvals: List[float] = []
     nsubseq = 0
     with np.errstate(divide="ignore", invalid="ignore"):
-        for label in fsubseq.subseq:
-            splitted = label.split("-")
-            if len(splitted) <= 1:
+        for label, subsequence in zip(fsubseq.subseq, fsubseq._subseq_objs):
+            # The parts come from the subsequence's event chain: R splits the label on
+            # "-", which breaks an event named "full-time" (TX-INT-20261122-021).
+            transitions = _transitions(subsequence)
+            if len(transitions) <= 1:
                 continue
             nsubseq += 1
-            for z in range(1, len(splitted)):
-                a = "-".join(splitted[:z])
-                b = "-".join(splitted[z:])
+            for z in range(1, len(transitions)):
+                a = _render_transitions(transitions[:z])
+                b = _render_transitions(transitions[z:])
                 counta = float(np.sum(col_sum[a]))
                 countb = float(np.sum(col_sum[b]))
                 countab = float(np.sum(col_sum[label]))
@@ -746,12 +791,58 @@ def _group_presence_table(weights, group_codes, presence, nlevels: int) -> np.nd
     ``xtabs`` fills each cell with ``tapply(w, by, sum)``: the cell's weights
     in input order, summed as R's ``sum`` does (:func:`_r_sum`).
     """
+    positive = weights[weights > 0]
+    if (
+        np.all(np.isfinite(weights))
+        and np.all(weights >= 0)
+        and positive.size
+        and (
+            positive.max() > 1 / np.finfo(float).eps / len(weights)
+            or positive.min() < np.sqrt(np.finfo(float).tiny)
+        )
+    ):
+        # Above the integer precision limit a cell can lose a whole case;
+        # tiny margins can underflow before the division in the expectation.
+        # Keep the original binary weights exactly until residuals are formed.
+        exact = np.full((nlevels, 2), Fraction(0), dtype=object)
+        for group, present, weight in zip(group_codes, presence, weights):
+            if group >= 0:
+                exact[group, int(present)] += Fraction(float(weight))
+        return exact
+
     table = np.zeros((nlevels, 2), dtype=float)
     for gi in range(nlevels):
         mask = group_codes == gi
         table[gi, 0] = _r_sum(weights[mask & (presence == 0)])
         table[gi, 1] = _r_sum(weights[mask & (presence == 1)])
     return table
+
+
+def _exact_presence_chisq(table: np.ndarray):
+    """Compute Pearson residuals and the shared Yates correction in the original mass units."""
+    from scipy.stats import chi2
+
+    def extended(value: Fraction) -> np.longdouble:
+        return np.longdouble(value.numerator) / np.longdouble(value.denominator)
+
+    rows = table.sum(axis=1)
+    columns = table.sum(axis=0)
+    if not all(rows) or not all(columns):
+        undefined = np.full(table.shape, np.nan)
+        return np.nan, np.nan, undefined, undefined, rows
+
+    expected = np.outer(rows, columns) / rows.sum()
+    difference = table - expected
+    correction = min(Fraction(1, 2), min(abs(difference).flat)) if table.shape == (2, 2) else 0
+    count = np.empty(table.shape, dtype=np.longdouble)
+    residuals = np.empty_like(count)
+    statistic = np.longdouble(0)
+    for cell, delta in np.ndenumerate(difference):
+        count[cell] = extended(expected[cell])
+        residuals[cell] = extended(delta) / np.sqrt(count[cell])
+        statistic += extended((abs(delta) - correction) ** 2 / expected[cell])
+    degrees = (table.shape[0] - 1) * (table.shape[1] - 1)
+    return float(statistic), float(chi2.sf(float(statistic), degrees)), residuals, count, rows
 
 
 def _chisq_test(table: np.ndarray):
@@ -771,6 +862,9 @@ def _chisq_test(table: np.ndarray):
     """
     from scipy.stats import chi2 as _chi2
 
+    table = np.asarray(table)
+    if table.dtype == object and table.size and isinstance(table.flat[0], Fraction):
+        return _exact_presence_chisq(table)
     table = np.asarray(table, dtype=float)
     nr, nc = table.shape
     n = _r_sum(table)
@@ -913,8 +1007,7 @@ def seqecmpgroup(
             stat, pval, resid, _E, sr = _chisq_test(table)
             if bonferroni:
                 pval = 1.0 - (1.0 - pval) ** ntest
-            with np.errstate(divide="ignore", invalid="ignore"):
-                freq = table[:, 1] / sr
+            freq = [present / total if total else np.nan for present, total in zip(table[:, 1], sr)]
             row["p.value"] = float(pval)
             row["statistic"] = float(stat)
             row["index"] = i + 1
@@ -932,7 +1025,10 @@ def seqecmpgroup(
                 row[f"Resid.{gl}"] = 0.0
         rows.append(row)
 
-    res = pd.DataFrame(rows)
+    # Named columns, so nothing frequent gives an empty result, not KeyError 'p.value'
+    # (TX-INT-20261122-066).
+    columns = ["p.value", "statistic", "index", *(f"Freq.{gl}" for gl in glevels)]
+    res = pd.DataFrame(rows, columns=[*columns, *(f"Resid.{gl}" for gl in glevels)])
     pvalues = res["p.value"].to_numpy(dtype=float)
     undefined = np.flatnonzero(np.isnan(pvalues))
     if undefined.size:
@@ -1082,8 +1178,36 @@ def _subseq_to_event_string(subseq) -> str:
     return "-".join(f"({lab})" for lab in subseq)
 
 
+def _transitions(subsequence) -> List[List[str]]:
+    """A mined subsequence's transitions: runs of simultaneous events of its event chain."""
+    groups: List[List[str]] = []
+    node = subsequence.event
+    while node is not None:
+        label = subsequence.dictionary[node.type - 1]
+        if not groups or node.gap > 0:
+            groups.append([label])
+        else:
+            groups[-1].append(label)
+        node = node.next
+    return groups
+
+
+def _render_transitions(groups: List[List[str]]) -> str:
+    """The label R prints for these transitions: ``(A,B)-(C)``."""
+    return "-".join("(" + ",".join(group) + ")" for group in groups)
+
+
 def _ntrans_nevent(subseq):
-    """The ``seqentrans`` ntrans/nevent formula (seqentrans.R lines 7-10)."""
+    """The ``seqentrans`` ntrans/nevent values.
+
+    For a mined subsequence they come from its event chain (transitions, events);
+    R splits the label on "-" and "," (seqentrans.R lines 7-10), which miscounts an
+    event named "full-time" (TX-INT-20261122-021). A plain label string, the only input
+    of the DataFrame convenience path, keeps R's formula.
+    """
+    if hasattr(subseq, "event") and hasattr(subseq, "dictionary"):
+        groups = _transitions(subseq)
+        return len(groups), sum(len(group) for group in groups)
     s = _subseq_to_event_string(subseq)
     ntrans = len(s.split("-"))
     nevent = ntrans - 1 + len(s.split(","))
@@ -1119,7 +1243,7 @@ def seqentrans(fsubseq, *, avg_occ: bool = False):
         # R returns a modified copy and leaves its argument unchanged.
         result = copy.copy(fsubseq)
         result.data = fsubseq.data.copy()
-        nt_ne = [_ntrans_nevent(s) for s in result.subseq]
+        nt_ne = [_ntrans_nevent(s) for s in result._subseq_objs]
         result.data["ntrans"] = [nt for nt, _ in nt_ne]
         result.data["nevent"] = [ne for _, ne in nt_ne]
         if avg_occ:
@@ -1128,10 +1252,12 @@ def seqentrans(fsubseq, *, avg_occ: bool = False):
             # (seqentrans.R:11-14; TX-AUD-20261019-016).
             total = getattr(fsubseq, "count_total", None)
             if total is None:
-                total = float(sum(s.weight for s in fsubseq.eseq))
-            if float(total) == 0.0:
+                total = sum(np.longdouble(s.weight) for s in fsubseq.eseq)
+            if total == 0.0:
                 raise ValueError("seqentrans(avg_occ=True) needs a positive total weight")
-            result.data["Avg.occ"] = result.data["Count"].astype(float) / float(total)
+            result.data["Avg.occ"] = np.asarray(
+                result.data["Count"].to_numpy(dtype=np.longdouble) / total, dtype=float
+            )
         return result
 
     if not isinstance(fsubseq, pd.DataFrame):
@@ -1149,10 +1275,12 @@ def seqentrans(fsubseq, *, avg_occ: bool = False):
         if "count" not in out.columns:
             raise ValueError("seqentrans(avg_occ=True) requires a 'count' column")
         wtot = fsubseq.attrs.get("seqe_weight_total")
-        if wtot is None or float(wtot) == 0.0:
+        if wtot is None or np.longdouble(wtot) == 0.0:
             raise ValueError(
                 "seqentrans(avg_occ=True) needs a positive 'seqe_weight_total' attr, set by "
                 "the caller to the total the counts were taken on (avg_occ = count / total)"
             )
-        out["avg_occ"] = out["count"].astype(float) / float(wtot)
+        out["avg_occ"] = np.asarray(
+            out["count"].to_numpy(dtype=np.longdouble) / np.longdouble(wtot), dtype=float
+        )
     return out

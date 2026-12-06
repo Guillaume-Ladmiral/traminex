@@ -8,7 +8,7 @@ import pandas as pd
 
 from ._categorical_order import r_factor
 from ._deprecated import _caller_stacklevel
-from ._rsum import r_sum
+from ._rsum import r_mean, r_sum
 
 ArrayLike = Union[np.ndarray, Sequence[float]]
 
@@ -22,12 +22,72 @@ def _as_square_matrix(diss: ArrayLike, *, squared: bool = False) -> np.ndarray:
     return D
 
 
-def _resolve_weights(n: int, weights: Optional[ArrayLike]) -> np.ndarray:
+def _pair_weight_array(weights, distances=None, members=None):
+    """Choose a wider exponent range only when finite pair masses or their products need it."""
+    raw = np.asarray(weights)
+    if raw.dtype == np.longdouble:
+        return raw
+    w = np.asarray(weights, dtype=float)
+    if not w.size or not np.all(np.isfinite(w)) or np.any(w < 0):
+        return w
+    positive = w[w > 0]
+    if not positive.size:
+        return w
+    limits = np.finfo(float)
+    largest = (np.longdouble(positive.max()) * w.size) ** 2
+    smallest = np.longdouble(positive.min()) ** 2
+    if largest > limits.max or smallest < limits.tiny:
+        return w.astype(np.longdouble)
+    if distances is not None and distances.size:
+        # Bound the weighted distances as well as w_i*w_j. Check in blocks so
+        # a large distance matrix does not require another full matrix. Only
+        # off-diagonal finite values can trigger a change of accumulator.
+        upper = float(min(np.longdouble(limits.max), limits.max / largest))
+        lower = float(limits.tiny / smallest)
+        count = distances.shape[0] if members is None else len(members)
+        block_size = max(1, _PRODUCT_BLOCK // max(1, count))
+        for start in range(0, count, block_size):
+            rows = slice(start, start + block_size)
+            selected = (
+                distances[rows] if members is None else distances[np.ix_(members[rows], members)]
+            )
+            block = np.abs(selected)
+            risky = ((block > 0) & (block <= lower)) | ((block >= upper) & np.isfinite(block))
+            np.fill_diagonal(risky[:, start:], False)
+            if np.any(risky):
+                return w.astype(np.longdouble)
+    return w
+
+
+def _mass_sum(values):
+    """Preserve extended intermediate masses until their ratios have been taken."""
+    if values.dtype == np.longdouble:
+        return values.sum(dtype=np.longdouble)
+    return r_sum(values)
+
+
+def _resolve_weights(n: int, weights: Optional[ArrayLike], distances=None) -> np.ndarray:
     if weights is None:
         return np.ones(n, dtype=float)
-    w = np.asarray(weights, dtype=float).reshape(-1)
+    w = _pair_weight_array(weights, distances).reshape(-1)
     if w.shape[0] != n:
         raise ValueError("weights must have one value per observation")
+    return w
+
+
+def _checked_weights(
+    n: int, weights: Optional[ArrayLike], replicate: bool, distances=None
+) -> np.ndarray:
+    """:func:`_resolve_weights`; replicating cases needs finite, non-negative weights.
+
+    R's replicate path refuses them too ("invalid 'times' argument"); traminex names
+    the problem instead of NumPy's repeat error (TX-INT-20261122-037). Other
+    permutation schemes keep R's handling (negative totals are computed,
+    TX-AUD-20261010-079; random-sampling checks its own weights).
+    """
+    w = _resolve_weights(n, weights, distances)
+    if replicate and (not np.all(np.isfinite(w)) or np.any(w < 0)):
+        raise ValueError("weights must be finite and non-negative")
     return w
 
 
@@ -57,7 +117,7 @@ def _c_accumulate(total: float, block: np.ndarray) -> float:
     """Continue a C ``double`` accumulator (``total += x``) over ``block`` in order."""
     if block.size == 0:
         return total
-    return float(np.add.accumulate(np.concatenate(([total], block)))[-1])
+    return np.add.accumulate(np.concatenate(([total], block)))[-1].item()
 
 
 _PRODUCT_BLOCK = 1 << 20  # products formed per vectorised block
@@ -89,7 +149,7 @@ def _c_weighted_pair_sum(D: np.ndarray, members: np.ndarray, w: np.ndarray) -> t
     dispatched, the same loop runs compiled, with the same bytes; it was most of
     ``dissassoc``'s permutation test (TX-AUD-20261010-083).
     """
-    compiled = _compiled_pair_sum()
+    compiled = None if w.dtype == np.longdouble else _compiled_pair_sum()
     if compiled is not None:
         result, totweights = compiled(
             np.asarray(D, dtype=np.float64),
@@ -145,6 +205,19 @@ def _case_indices(indices: Optional[ArrayLike], n: int) -> np.ndarray:
     return idx.astype(int)
 
 
+def _weighted_members(D, indices, weights):
+    """Preserve weight validation order and inspect only distances the kernel will read."""
+    n = D.shape[0]
+    if indices is None:
+        return np.arange(n), _resolve_weights(n, weights, D)
+    w = _resolve_weights(n, weights)
+    members = _case_indices(indices, n)
+    if weights is not None and members.size > 1:
+        subset_weights = _pair_weight_array(w[members], D, members)
+        w = w.astype(subset_weights.dtype, copy=False)
+    return members, w
+
+
 def weighted_pairwise_sum(
     diss: ArrayLike,
     indices: Optional[ArrayLike] = None,
@@ -152,10 +225,13 @@ def weighted_pairwise_sum(
 ) -> float:
     """Weighted sum of pairwise dissimilarities over a subset.
 
-    Computes ``sum_{i<j in indices} w_i * w_j * D[i, j]`` (strictly off-diagonal,
-    like TraMineR's C routines). This is the raw sum-of-squares building block of
-    R TraMineR's weighted discrepancy analysis (``tmrWeightedInertiaDist`` before
-    its normalization step).
+    Computes ``sum_{i<j in indices} w_i * w_j * D[i, j]``, the upper triangle
+    (strictly off-diagonal, like TraMineR's C routines). R TraMineR's
+    ``tmrWeightedInertiaDist`` adds ``w[j] * w[i] * D[j, i]``, the lower triangle
+    (weightedinertia.cpp:28-29), so its sum before normalization is
+    ``weighted_pairwise_sum(D.T, indices, weights)``, as :func:`weighted_inertia`
+    computes it. The two agree for a symmetric matrix and differ for an
+    asymmetric one (TX-INT-20261122-038).
 
     Parameters
     ----------
@@ -168,16 +244,14 @@ def weighted_pairwise_sum(
         Per-observation weights of length n. Defaults to 1.
     """
     D = _as_square_matrix(diss)
-    n = D.shape[0]
-    w = _resolve_weights(n, weights)
-    idx = _case_indices(indices, n)
+    idx, w = _weighted_members(D, indices, weights)
     if idx.size <= 1:
         return 0.0
     # Non-finite case weights are R-faithfully propagated rather than refused
     # (see :func:`weighted_inertia`), so NaN/Inf arithmetic here is intended.
     # ``D.T[j, i]`` is ``D[i, j]``: the upper triangle, summed in R's order.
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        return _c_weighted_pair_sum(D.T, idx, w)[0]
+        return float(_c_weighted_pair_sum(D.T, idx, w)[0])
 
 
 def weighted_inertia(
@@ -203,14 +277,12 @@ def weighted_inertia(
     quantity used by R ``dissassoc`` / ``disstree`` for group residuals.
     """
     D = _as_square_matrix(diss)
-    n = D.shape[0]
-    w = _resolve_weights(n, weights)
     # Summing non-finite weights is intended arithmetic on this path -- `Inf +
     # -Inf` is a legitimate NaN that R propagates -- so it must not raise a
     # numpy warning, matching the other weighted entry points of this module.
-    idx = _case_indices(indices, n)
+    idx, w = _weighted_members(D, indices, weights)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        return _c_weighted_inertia_dist(D, idx, w)
+        return float(_c_weighted_inertia_dist(D, idx, w))
 
 
 def dissvar(
@@ -246,20 +318,20 @@ def dissvar(
     if weights is None:
         # R's unweighted shortcut: sum(diss)/(2*nrow(diss)^2).
         return float(D.sum() / (2.0 * n * n))
-    w = _resolve_weights(n, weights)
+    w = _resolve_weights(n, weights, D)
     # Non-finite case weights are R-faithfully propagated rather than refused
     # (see :func:`weighted_inertia`), so summing them is intended arithmetic --
     # `Inf + -Inf` is a legitimate NaN here -- and must not raise a numpy
     # warning, exactly as in the other weighted entry points of this module.
     with np.errstate(divide="ignore", invalid="ignore"):
         totw = _c_accumulate(0.0, w)  # the kernel's running total
-        inertia = weighted_inertia(D, None, w)
+        inertia = _c_weighted_inertia_dist(D, np.arange(n), w)
         # Second guarded division of the C kernel's `var=TRUE` branch
         # (SOURCES/TraMineR/src/weightedinertia.cpp:36-38): when the total
         # weight is not strictly positive R returns the value undivided, so NaN
         # and the raw negative/zero-sum results survive rather than becoming a
         # finite 0.0.
-        return inertia / totw if totw > 0 else inertia
+        return float(inertia / totw if totw > 0 else inertia)
 
 
 def dissvar_grp(
@@ -332,7 +404,7 @@ def _weighted_inertia_contrib(D: np.ndarray, idx: np.ndarray, w: np.ndarray) -> 
     idx = np.asarray(idx, dtype=int).reshape(-1)
     size = idx.size
     ws = w[idx]
-    contrib = np.zeros(size, dtype=float)
+    contrib = np.zeros(size, dtype=w.dtype)
     # Non-finite case weights are R-faithfully propagated here rather than
     # refused (see :func:`weighted_inertia`), so the resulting NaN/Inf arithmetic
     # is intended and must not raise a numpy warning. The total-weight sum is
@@ -360,9 +432,7 @@ def _r_weighted_mean(values: np.ndarray, weights: np.ndarray) -> float:
     """R's ``weighted.mean(x, w)``: ``sum((x * w)[w != 0]) / sum(w)`` with R's long-double
     ``sum()`` (batch-12 review M-4), unguarded: a weight total of 0 gives NaN or Inf."""
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        return float(
-            np.float64(r_sum((values * weights)[weights != 0])) / np.float64(r_sum(weights))
-        )
+        return np.divide(_mass_sum((values * weights)[weights != 0]), _mass_sum(weights))
 
 
 def _disscenter_values(D: np.ndarray, grpint: np.ndarray, w: np.ndarray) -> np.ndarray:
@@ -392,16 +462,15 @@ def _weighted_residuals_z(vals: np.ndarray, w: np.ndarray) -> float:
     and a negative total is used as it is (dissassocweighted.R:4-6).
     """
     with np.errstate(divide="ignore", invalid="ignore"):
-        product = vals * w
-        mean = np.sum(product[w != 0]) / np.sum(w)
-        return float(np.sum(w * (vals - mean) ** 2))
+        mean = _r_weighted_mean(vals, w)
+        return _mass_sum(w * (vals - mean) ** 2)
 
 
 def _unweighted_residuals_z(vals: np.ndarray) -> float:
     """R ``UnweightedResidualsZ``: sum_i (x_i - mean(x))^2."""
     if vals.size == 0:
         return 0.0
-    return float(np.sum((vals - vals.mean()) ** 2))
+    return r_sum((vals - r_mean(vals)) ** 2)  # R's mean() and sum() (G7-02)
 
 
 _DISSASSOC_STAT_NAMES = ["Pseudo F", "Pseudo Fbf", "Pseudo R2", "Bartlett", "Levene"]
@@ -422,21 +491,22 @@ def _compute_weighted_test_values(
     """
     # Use numpy float semantics throughout so degenerate cases yield inf/nan
     # exactly as R does, instead of raising ZeroDivisionError.
-    sc_tot = np.float64(sc_tot)
-    totweights = np.float64(totweights)
-    k_float = np.float64(k)
-    dissc_sc_tot = np.float64(dissc_sc_tot)
-    sc_res = np.float64(0.0)
-    lns = np.float64(0.0)
-    nlnvi = np.float64(0.0)
-    fbf_denom = np.float64(0.0)
-    sumz = np.float64(0.0)
-    s1ni = np.float64(0.0)
+    dtype = np.longdouble if isinstance(totweights, np.longdouble) else np.float64
+    sc_tot = dtype(sc_tot)
+    totweights = dtype(totweights)
+    k_float = dtype(k)
+    dissc_sc_tot = dtype(dissc_sc_tot)
+    sc_res = dtype(0.0)
+    lns = dtype(0.0)
+    nlnvi = dtype(0.0)
+    fbf_denom = dtype(0.0)
+    sumz = dtype(0.0)
+    s1ni = dtype(0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
         for ni, sc_resi, zi in group_terms:
-            ni = np.float64(ni)
-            sc_resi = np.float64(sc_resi)
-            sumz += np.float64(zi)
+            ni = dtype(ni)
+            sc_resi = dtype(sc_resi)
+            sumz += dtype(zi)
             vari = sc_resi / ni
             lns += (ni - 1.0) * (vari / (totweights - k_float))
             nlnvi += (ni - 1.0) * np.log(vari)
@@ -451,7 +521,7 @@ def _compute_weighted_test_values(
         pseudo_f = (sc_exp / (k_float - 1.0)) / (sc_res / (totweights - k_float))
         fpf = sc_exp / fbf_denom
         pseudo_w = ((dissc_sc_tot - sumz) / (k_float - 1.0)) / (sumz / (totweights - k_float))
-    return np.array([pseudo_f, fpf, pseudo_r2, bartlett, pseudo_w], dtype=float)
+    return np.array([pseudo_f, fpf, pseudo_r2, bartlett, pseudo_w], dtype=dtype)
 
 
 def _permutation_pvalues(t: np.ndarray, t0: np.ndarray) -> np.ndarray:
@@ -474,11 +544,11 @@ def _tramineR_permutation(
 ) -> Dict[str, Any]:
     """Port of R ``TraMineR.permutation``: t[0]=t0, pval = mean(t >= t0)."""
     identity = np.arange(n_items, dtype=int)
-    t0 = np.asarray(statistic(identity), dtype=float)
+    t0 = np.asarray(statistic(identity))
     R = int(R)
     out: Dict[str, Any] = {"R": R, "t0": t0}
     if R > 1:
-        t = np.empty((R, t0.size), dtype=float)
+        t = np.empty((R, t0.size), dtype=np.result_type(t0.dtype, float))
         t[0] = t0
         for r in range(1, R):
             t[r] = statistic(rng.permutation(n_items))
@@ -523,6 +593,52 @@ class DissAssocResult:
             "Discrepancy per level:\n"
             f"{self.groups}"
         )
+
+
+def _replicate_counts(w):
+    """Validate the expanded length before converting frequency counts to platform integers."""
+    if _mass_sum(w) > np.iinfo(np.intp).max // np.dtype(np.intp).itemsize:
+        raise ValueError("replicated case count exceeds the addressable array size")
+    return w.astype(np.intp)
+
+
+def _replicate_association(D, grpint, w, sc_tot, totweights, k, R, rng):
+    """Use original frequencies for the observed statistic; expand only for random draws."""
+    n = w.size
+    dissc = _disscenter_values(D, grpint, w)
+    dissc_sc_tot = _weighted_residuals_z(dissc, w)
+    if R <= 1:
+        terms = []
+        for g in range(k):
+            wind = np.flatnonzero((grpint == g) & (w > 0))
+            ni = _mass_sum(w[wind])
+            sc_resi = _c_weighted_inertia_dist(D, wind, w)
+            zi = _weighted_residuals_z(dissc[wind], w[wind])
+            terms.append((ni, sc_resi, zi))
+        t0 = _compute_weighted_test_values(
+            terms, sc_tot=sc_tot, totweights=totweights, k=k, dissc_sc_tot=dissc_sc_tot
+        )
+        return {"R": int(R), "t0": t0, "pval": np.full(t0.size, np.nan), "t": None}
+    wint = _replicate_counts(w)
+    indrep = np.repeat(np.arange(n, dtype=int), wint)
+    grouprep = np.repeat(grpint, wint)
+    indgrp_rep: List[np.ndarray] = [np.flatnonzero(grouprep == g) for g in range(k)]
+
+    def statistic(ind: np.ndarray) -> np.ndarray:
+        terms = []
+        for g in range(k):
+            nind = indrep[ind[indgrp_rep[g]]]
+            wwt = np.bincount(nind, minlength=n).astype(float)
+            wind = np.flatnonzero(wwt > 0)
+            ni = float(nind.size)
+            sc_resi = weighted_inertia(D, wind, wwt)
+            zi = _weighted_residuals_z(dissc[wind], wwt[wind])
+            terms.append((ni, sc_resi, zi))
+        return _compute_weighted_test_values(
+            terms, sc_tot=sc_tot, totweights=totweights, k=k, dissc_sc_tot=dissc_sc_tot
+        )
+
+    return _tramineR_permutation(indrep.size, R, statistic, rng)
 
 
 def dissassoc(
@@ -586,7 +702,7 @@ def dissassoc(
         D = D[np.ix_(keep, keep)]
         group = group[keep]
         if weights is not None:
-            weights = np.asarray(weights, dtype=float)[keep]
+            weights = _resolve_weights(valid.size, weights)[keep]  # length first (036)
     n = D.shape[0]
     if squared:
         D = D**2
@@ -607,14 +723,13 @@ def dissassoc(
                 "combined with weights; use 'replicate', 'rounded-replicate', "
                 "'diss', 'group', 'permute' or 'random-sampling', or drop weights"
             )
-        w = _resolve_weights(n, weights)
+        w = _checked_weights(n, weights, use_replicate, D)
     if use_replicate:
         round_error = float(np.abs(np.round(w) - w).sum())
         if round_error > 0:
             if weight_permutation == "replicate":
                 raise ValueError("to permute replicates, weights must be integers")
             w = np.round(w)
-        w = w.astype(float)
     allowed_methods = {
         "none",
         "diss",
@@ -632,42 +747,42 @@ def dissassoc(
     if weight_permutation == "random-sampling":
         if np.any(w < 0):
             raise ValueError("random-sampling weights must be nonnegative")
-        weight_sum = float(w.sum())
+        weight_sum = _mass_sum(w)
         if weight_sum <= 0:
             raise ValueError("random-sampling weights must have a positive sum")
-        w = w * n / weight_sum
+        w = np.asarray(w * n / weight_sum, dtype=float)
 
     # R: grp <- factor(group[!is.na(group)]) (dissassocweighted.R:294) keeps a
     # factor's level order; plain values are sorted.
     labels, grpint, _ = _factor(group, declared)
     k = len(labels)
-    totweights = float(w.sum())
-    sc_tot = weighted_inertia(D, None, w)
+    totweights = _mass_sum(w)  # R's long-double sum() (reviewer item G7-02)
+    sc_tot = _c_weighted_inertia_dist(D, np.arange(n), w)
 
     # Per-group discrepancy table.
-    group_n = np.zeros(k + 1, dtype=float)
-    group_disc = np.zeros(k + 1, dtype=float)
+    group_n = np.zeros(k + 1, dtype=w.dtype)
+    group_disc = np.zeros(k + 1, dtype=w.dtype)
     sc_res = 0.0
     for g in range(k):
         idx = np.flatnonzero(grpint == g)
-        ng = float(w[idx].sum())
+        ng = _mass_sum(w[idx])
         group_n[g] = ng
         # R computes every group whose weight total is not zero, negative totals included (dissassocweighted.R:313-330).
         if ng != 0:
-            r = weighted_inertia(D, idx, w)
+            r = _c_weighted_inertia_dist(D, idx, w)
             group_disc[g] = r / ng
             sc_res += r
     group_n[k] = totweights
     # R divides in floating point: a zero total weight gives NaN (0/0) or an
     # infinity, where Python's float division raised (TX-AUD-20261010-096).
     with np.errstate(divide="ignore", invalid="ignore"):
-        group_disc[k] = np.float64(sc_tot) / np.float64(totweights)
+        group_disc[k] = np.divide(sc_tot, totweights)
     groups_df = pd.DataFrame(
         {"n": group_n, "discrepancy": group_disc},
         index=labels + ["Total"],
     )
-    ss = np.array([sc_tot - sc_res, sc_res, sc_tot], dtype=float)
-    df_ = np.array([k - 1.0, totweights - k, totweights - 1.0], dtype=float)
+    ss = np.array([sc_tot - sc_res, sc_res, sc_tot], dtype=w.dtype)
+    df_ = np.array([k - 1.0, totweights - k, totweights - 1.0], dtype=w.dtype)
     with np.errstate(divide="ignore", invalid="ignore"):
         mse = ss / df_  # R yields Inf/NaN on degenerate groupings (k == 1)
     anova = pd.DataFrame({"SS": ss, "df": df_, "MSE": mse}, index=["Exp", "Res", "Total"])
@@ -686,9 +801,9 @@ def dissassoc(
         def statistic(ind: np.ndarray) -> np.ndarray:
             terms = []
             for g in range(k):
-                members = ind[indgrp[g]]
+                members = np.sort(ind[indgrp[g]])
                 ni = float(members.size)
-                sc_resi = weighted_inertia(D, members, w)
+                sc_resi = _c_weighted_inertia_dist(D, members, w)
                 zi = _unweighted_residuals_z(dissc[members])
                 terms.append((ni, sc_resi, zi))
             return _compute_weighted_test_values(
@@ -703,9 +818,9 @@ def dissassoc(
         def statistic(ind: np.ndarray) -> np.ndarray:
             terms = []
             for g in range(k):
-                members = ind[indgrp[g]]
-                ni = float(w[indgrp[g]].sum())
-                sc_resi = weighted_inertia(D, members, w)
+                members = np.sort(ind[indgrp[g]])
+                ni = _mass_sum(w[indgrp[g]])
+                sc_resi = _c_weighted_inertia_dist(D, members, w)
                 # The Levene residuals are taken at the *permuted* positions
                 # (dissassocweighted.R:119-125: WeightedResidualsZ(dissc[wind],
                 # ww[wind]) with wind the permuted members). Only the "group"
@@ -730,14 +845,14 @@ def dissassoc(
                     ww = w[rng.permutation(n)]
             else:
                 ww = w[ind]
-            sc_tot_p = weighted_inertia(D, None, ww)
+            sc_tot_p = _c_weighted_inertia_dist(D, np.arange(n), ww)
             dissc_p = _disscenter_values(D, grpint[ind], ww)
             dissc_sc_tot_p = _weighted_residuals_z(dissc_p, ww)
             terms = []
             for g in range(k):
-                members = ind[indgrp[g]]
-                ni = float(ww[indgrp[g]].sum())
-                sc_resi = weighted_inertia(D, members, ww)
+                members = np.sort(ind[indgrp[g]])
+                ni = _mass_sum(ww[indgrp[g]])
+                sc_resi = _c_weighted_inertia_dist(D, members, ww)
                 zi = _weighted_residuals_z(dissc_p[indgrp[g]], ww[indgrp[g]])
                 terms.append((ni, sc_resi, zi))
             return _compute_weighted_test_values(
@@ -754,8 +869,8 @@ def dissassoc(
         t0_terms = []
         for g in range(k):
             members = indgrp[g]
-            ni = float(w[members].sum())
-            sc_resi = weighted_inertia(D, members, w)
+            ni = _mass_sum(w[members])
+            sc_resi = _c_weighted_inertia_dist(D, members, w)
             zi = _weighted_residuals_z(dissc_t0[members], w[members])
             t0_terms.append((ni, sc_resi, zi))
         t0 = _compute_weighted_test_values(
@@ -817,29 +932,8 @@ def dissassoc(
         else:
             perms["t"] = None
             perms["pval"] = np.full(t0.size, np.nan)
-    else:  # replicate / rounded-replicate
-        wint = w.astype(int)
-        indrep = np.repeat(np.arange(n, dtype=int), wint)
-        grouprep = np.repeat(grpint, wint)
-        indgrp_rep: List[np.ndarray] = [np.flatnonzero(grouprep == g) for g in range(k)]
-        dissc = _disscenter_values(D, grpint, w)
-        dissc_sc_tot = _weighted_residuals_z(dissc, w)
-
-        def statistic(ind: np.ndarray) -> np.ndarray:
-            terms = []
-            for g in range(k):
-                nind = indrep[ind[indgrp_rep[g]]]
-                wwt = np.bincount(nind, minlength=n).astype(float)
-                wind = np.flatnonzero(wwt > 0)
-                ni = float(nind.size)
-                sc_resi = weighted_inertia(D, wind, wwt)
-                zi = _weighted_residuals_z(dissc[wind], wwt[wind])
-                terms.append((ni, sc_resi, zi))
-            return _compute_weighted_test_values(
-                terms, sc_tot=sc_tot, totweights=totweights, k=k, dissc_sc_tot=dissc_sc_tot
-            )
-
-        perms = _tramineR_permutation(indrep.size, R, statistic, rng)
+    else:
+        perms = _replicate_association(D, grpint, w, sc_tot, totweights, k, R, rng)
 
     stat = pd.DataFrame(
         {"t0": perms["t0"], "p_value": perms["pval"]},
@@ -931,7 +1025,7 @@ def _weighted_inertia_contrib_ext(
     with np.errstate(divide="ignore", invalid="ignore"):
         # The group-weight sum belongs inside the guard for the same reason as
         # the arithmetic below: `Inf + -Inf` is a legitimate NaN that R keeps.
-        totw = float(wg.sum())
+        totw = wg.sum()
         ext = (D[np.ix_(others, idx)] @ wg) * w_others / (w_others * totw)
     return members, ext
 
@@ -1011,7 +1105,7 @@ def disscenter(
     group = np.asarray(group)
     if group.shape[0] != n:
         raise ValueError("group must have one value per observation")
-    w = _resolve_weights(n, weights)
+    w = _resolve_weights(n, weights, D)
 
     # R: grp <- factor(group) (disscenter.R:47) keeps a factor's level order.
     labels, codes, firsts = _factor(group, declared)
@@ -1028,7 +1122,7 @@ def disscenter(
             # unconditionally (SOURCES/TraMineR/R/disscenter.R:80), so a zero or
             # non-finite group weight propagates NaN/Inf into every column entry.
             with np.errstate(divide="ignore", invalid="ignore"):
-                mean_half = float(np.sum(d_mem * wg) / float(wg.sum())) / 2.0
+                mean_half = np.sum(d_mem * wg) / wg.sum() / 2.0
                 out[members, gi] = d_mem - mean_half
                 out[others, gi] = d_oth - mean_half
         return pd.DataFrame(out, columns=labels)
@@ -1101,7 +1195,8 @@ def gower_matrix(
             raise ValueError("weights must have length equal to nrow(D)")
     from .diss_mfa import _gower_matrix_weighted
 
-    return _gower_matrix_weighted(D, squared, w)
+    with np.errstate(over="ignore"):
+        return np.asarray(_gower_matrix_weighted(D, squared, w), dtype=float)
 
 
 def dissvar_summary(D: np.ndarray, labels: Optional[np.ndarray] = None) -> Dict[str, Any]:
@@ -1211,6 +1306,15 @@ def dissassoc_test(
 
 def _zscore_cols(M: np.ndarray) -> np.ndarray:
     """Per-column z-score (R ``scale``: centre by mean, divide by sd, ddof=1)."""
+    if M.dtype != np.longdouble and M.size and np.all(np.isfinite(M)):
+        # Standard deviations square differences. Weighted ranks can exceed
+        # that exponent range even when every case-pair frequency fits.
+        nonzero = np.abs(M[M != 0])
+        if nonzero.size and (
+            nonzero.max() > np.sqrt(np.finfo(float).max / M.shape[0]) / 2
+            or nonzero.min() < np.sqrt(np.finfo(float).tiny)
+        ):
+            M = M.astype(np.longdouble)
     mu = M.mean(axis=0)
     sd = M.std(axis=0, ddof=1)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -1228,7 +1332,7 @@ def _weighted_midrank(values: ArrayLike, weights: ArrayLike) -> np.ndarray:
     from scipy.stats import rankdata
 
     x = np.asarray(values, dtype=float).reshape(-1)
-    w = np.asarray(weights, dtype=float).reshape(-1)
+    w = np.asarray(weights, dtype=np.result_type(np.asarray(weights).dtype, float)).reshape(-1)
     if x.size != w.size:
         raise ValueError("weighted ranks require one weight per value")
     if not np.all(np.isfinite(x)):
@@ -1236,14 +1340,14 @@ def _weighted_midrank(values: ArrayLike, weights: ArrayLike) -> np.ndarray:
     order = np.argsort(x, kind="stable")
     sorted_x = x[order]
     sorted_w = w[order]
-    sorted_ranks = np.full(x.size, np.nan, dtype=float)
+    sorted_ranks = np.full(x.size, np.nan, dtype=w.dtype)
     lower_weight = 0.0
     start = 0
     while start < x.size:
         stop = start + 1
         while stop < x.size and sorted_x[stop] == sorted_x[start]:
             stop += 1
-        tie_weight = float(sorted_w[start:stop].sum())
+        tie_weight = sorted_w[start:stop].sum().item()
         rank = lower_weight + (tie_weight + 1.0) / 2.0
         if stop == x.size and stop - start > 1:
             sorted_ranks[start + 1 : stop] = rank
@@ -1272,13 +1376,13 @@ def _wtd_corr_p(M: np.ndarray, ww: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """
     from scipy import stats as _spstats
 
-    sw = float(ww.sum())
+    sw = ww.sum().item()
     mu = (ww[:, None] * M).sum(axis=0) / sw
     Mc = M - mu
     var = (ww[:, None] * Mc**2).sum(axis=0) / (sw - 1.0)
     Xs = Mc / np.sqrt(var)
     corr = (Xs.T @ (ww[:, None] * Xs)) / (sw - 1.0)
-    corr = np.clip(corr, -1.0, 1.0)
+    corr = np.asarray(np.clip(corr, -1.0, 1.0), dtype=float)
     np.fill_diagonal(corr, 1.0)
     # R lm excludes zero-weight observations from its residual degrees of
     # freedom even though wtd.cor retains them in the input vectors.
@@ -1356,7 +1460,7 @@ def dissdomassoc(
     i_idx, j_idx = np.triu_indices(ncases, k=1)
     cols = np.column_stack([D[j_idx, i_idx] for D in mats])
 
-    w = np.ones(ncases) if weights is None else np.asarray(weights, dtype=float)
+    w = np.ones(ncases) if weights is None else _pair_weight_array(weights)
     if w.shape[0] != ncases:
         raise ValueError("length of weights not equal to number of cases!")
     ww = w[i_idx] * w[j_idx]

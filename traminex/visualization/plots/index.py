@@ -274,13 +274,24 @@ def sequence_index_plot_grouped(
     return fig, ax, resolved_order.copy()
 
 
+def _weighted_medoid(D: np.ndarray, members: np.ndarray, weights) -> int:
+    """Position within ``members`` of their (weighted) medoid: R's disscenter, first minimum."""
+    from ...diss import disscenter
+
+    sub = np.asarray(D, dtype=float)[np.ix_(members, members)]
+    member_weights = None if weights is None else np.asarray(weights, dtype=float)[members]
+    return int(disscenter(sub, weights=member_weights, medoids_index="first"))
+
+
 @_close_new_figures_on_error
 @_require_stslist
 def overlay_representatives_on_index_plot(
     x: STSList, labels: np.ndarray, D: Optional[np.ndarray] = None, *, figsize=(8, 4)
 ):
-    """Convenience: draw grouped index plot and highlight cluster medoids if D provided."""
-    from ...cluster import medoid_index
+    """Convenience: draw grouped index plot and highlight cluster medoids if D provided.
+
+    With sequence weights the highlighted medoid is the weighted one.
+    """
 
     labels = np.asarray(labels)
     order = np.argsort(labels, kind="stable")
@@ -290,9 +301,8 @@ def overlay_representatives_on_index_plot(
             idx = np.where(labels == c)[0]
             if idx.size == 0:
                 continue
-            sub = D[np.ix_(idx, idx)]
-            mlocal = medoid_index(sub)
-            med_global = int(idx[mlocal])
+            # The weighted medoid, as R's disscenter(weights=) gives it (076 c).
+            med_global = int(idx[_weighted_medoid(D, idx, x.weights)])
             # find the row in the reordered matrix
             pos = int(np.where(order == med_global)[0][0])
             ax.axhline(pos - 0.5, color="red", linewidth=1.5)

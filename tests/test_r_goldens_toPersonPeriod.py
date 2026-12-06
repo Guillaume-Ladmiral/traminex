@@ -236,12 +236,17 @@ def test_default_ids_follow_r_rowname_order_beyond_nine():
     assert toPersonPeriod(sequence)["id"].tolist() == [1, 10, 11, 12, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
-def test_duplicate_ids_use_r_factor_level_state_order():
+def test_duplicate_ids_are_refused_and_observations_keep_their_owners():
+    with pytest.raises(ValueError, match="duplicate.*row.names"):
+        STSList(data=np.array([[0], [1]]), alphabet=["Z", "A"], ids=["p", "p"])
     sequence = STSList(
         data=np.array([[0], [1]], dtype=int),
         alphabet=["Z", "A"],
-        ids=["p", "p"],
+        ids=["p", "q"],
     )
+    with pytest.raises(TypeError, match="read-only"):
+        sequence.ids[1] = "p"
+    assert toPersonPeriod(sequence)["id"].tolist() == ["p", "q"]
     assert toPersonPeriod(sequence)["state"].tolist() == ["Z", "A"]
 
 

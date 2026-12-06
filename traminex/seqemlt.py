@@ -8,7 +8,7 @@ from typing import List, Optional
 import numpy as np
 from scipy import linalg
 
-from .sequences import STSList
+from .sequences import STSList, _weight_sum_dtype
 from .sequences import alphabet as sequence_alphabet
 
 
@@ -30,6 +30,15 @@ class EMLTResult:
     a: float
     b: float
     weighted: bool
+
+    @property
+    def fitted_situations(self) -> list[str]:
+        """Labels in the row order of the fitted covariance and loadings."""
+        return [
+            label
+            for label, value in zip(self.situations, self.distance_matrix.diagonal())
+            if np.isfinite(value)
+        ]
 
 
 def _situation_layout(n_states: int, n_periods: int) -> tuple[np.ndarray, np.ndarray]:
@@ -65,13 +74,17 @@ def _transition_rates(
     disj: np.ndarray,
     weights: Optional[np.ndarray],
 ) -> np.ndarray:
-    weighted = disj if weights is None else np.asarray(weights, dtype=float)[:, None] * disj
+    # Each case counts once: rate = sum(w d_i d_j) / sum(w d_i). R weights both factors of
+    # the cross product (seqemlt.R:51-82), so its rates scale with the weights and can
+    # exceed 1 (TX-INT-20261122-006, a recorded correction of R).
+    dtype = _weight_sum_dtype(weights, disj.shape[0])
+    weighted = disj if weights is None else np.asarray(weights, dtype=dtype)[:, None] * disj
     n_situations = disj.shape[1]
     transitions = np.zeros((n_situations, n_situations), dtype=float)
     for source in range(n_situations):
-        frequency = float(np.sum(weighted[:, source]))
+        frequency = np.sum(weighted[:, source])
         if frequency > 0:
-            transitions[source, source:] = (weighted[:, source] @ weighted[:, source:]) / frequency
+            transitions[source, source:] = (weighted[:, source] @ disj[:, source:]) / frequency
         else:
             transitions[source, source:] = np.nan
     return transitions
@@ -169,7 +182,12 @@ def seqemlt(
     b: float = 1.0,
     weighted: bool = True,
 ) -> EMLTResult:
-    """Compute TraMineRextras-compatible EMLT situation and case coordinates."""
+    """Compute situation and case coordinates on the positive-weight support.
+
+    sit_freq counts observed cases before weighting. fitted_situations names the
+    situations used in PCA. Distances and correlations involving unsupported
+    situations are missing, as are the coordinates of cases containing them.
+    """
     if not isinstance(seqdata, STSList):
         raise TypeError("seqdata must be an STSList state sequence object")
     states = list(sequence_alphabet(seqdata))
@@ -188,15 +206,21 @@ def seqemlt(
             raise ValueError("sequence weights must have one value per case")
     transitions = _transition_rates(disjunctive, case_weights)
     profiles = _situation_profiles(transitions, sit_time, float(a), float(b))
-    active = np.flatnonzero(frequencies != 0)
-    if active.size == 0:
+    if not np.any(frequencies):
         # No situation is observed (no sequence, or only missing cells): R's seqemlt
         # stops there (TX-REP-20261023-005).
         raise ValueError("subscript out of bounds: no state is observed in seqdata")
+    # The diagonal is the conditional probability of a situation given itself:
+    # one on the fitted support, undefined for weight zero.
+    supported = np.isfinite(transitions.diagonal())
+    active = np.flatnonzero(supported)
+    if active.size == 0:
+        raise ValueError("no observed situation has positive-weight support")
     distances = _profile_distance(profiles, active)
     benz = _benzecri(distances[np.ix_(active, active)])
     principal = _princomp_cor(benz)
     coordinates = disjunctive[:, active] @ principal["scores"]
+    coordinates[np.any(disjunctive[:, ~supported], axis=1)] = np.nan
     correlation = _correlations(benz, active, sit_time.size)
     return EMLTResult(
         states=states,

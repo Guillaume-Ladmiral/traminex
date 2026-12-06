@@ -25,9 +25,9 @@ import numpy as np
 import pandas as pd
 
 from ._categorical_order import r_factor
-from .diss import disscenter
+from .diss import _pair_weight_array, disscenter
 from .distances import seqdist
-from .sequences import STSList
+from .sequences import STSList, _real_state_codes, _selected_sequence_ids
 
 
 def _resolve_squared(squared) -> tuple[bool, int]:
@@ -64,7 +64,7 @@ def _seqxcomp(
 
     weighted = weighted and weights is not None
     if weighted:
-        w = np.asarray(weights, dtype=float)
+        w = _pair_weight_array(weights)
         w1 = w[r1]
         w2 = w[r2]
         if weight_by == "by.group":
@@ -83,13 +83,13 @@ def _seqxcomp(
     dist_s1 = np.asarray(disscenter(diss[np.ix_(r1, r1)], weights=w1, squared=squared), dtype=float)
     dist_s2 = np.asarray(disscenter(diss[np.ix_(r2, r2)], weights=w2, squared=squared), dtype=float)
 
-    ss = float(np.sum(wcat * dist_s**lrt_pow))
-    ss1 = float(np.sum(w1 * dist_s1**lrt_pow))
-    ss2 = float(np.sum(w2 * dist_s2**lrt_pow))
+    ss = np.sum(wcat * dist_s**lrt_pow)
+    ss1 = np.sum(w1 * dist_s1**lrt_pow)
+    ss2 = np.sum(w2 * dist_s2**lrt_pow)
 
     del is_lrt, is_bic  # R's worker always computes all four intermediates.
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        lrt = n0 * (np.log(ss / n0) - np.log((ss1 + ss2) / n0))
+        lrt = float(n0 * (np.log(ss / n0) - np.log((ss1 + ss2) / n0)))
         p_lrt = float(_spstats.chi2.sf(lrt, 1))
         bic = lrt - np.log(n0)
         bf = np.exp(bic / 2.0)
@@ -415,7 +415,7 @@ def _subset_sequence(x: STSList, rows: np.ndarray) -> STSList:
         void_code=x.void_code,
         weights=None if x.weights is None else x.weights[indexes].copy(),
         start=x.start,
-        ids=None if x.ids is None else [x.ids[int(index)] for index in indexes],
+        ids=_selected_sequence_ids(x.ids, indexes),
         missing_color=x.missing_color,
         issues=None,
     )
@@ -446,15 +446,33 @@ def _recode_sequence_data(
 def _combine_sequences(first: STSList, second: STSList) -> STSList:
     if first.nr != second.nr or first.void != second.void:
         raise ValueError("nr and/or void mismatch between STSList objects")
-    first_states = set(first.alphabet)
-    second_states = set(second.alphabet)
-    if first_states.issubset(second_states):
-        provider = second
-    elif second_states.issubset(first_states):
-        provider = first
+    # R's rbind.stslist (stslist-methods.R:111-119) compares the real alphabets (the
+    # markers are not states) and keeps the first object's unless the second's is
+    # longer; seqCompare passes the larger group first (TX-INT-20261122-025, -026).
+    first_codes, second_codes = _real_state_codes(first), _real_state_codes(second)
+    first_states = [first.alphabet[code] for code in first_codes]
+    second_states = [second.alphabet[code] for code in second_codes]
+    if len(first_states) < len(second_states):
+        provider, provider_codes, covered = (
+            second,
+            second_codes,
+            set(first_states) <= set(second_states),
+        )
     else:
+        provider, provider_codes, covered = (
+            first,
+            first_codes,
+            set(second_states) <= set(first_states),
+        )
+    if not covered:
         raise ValueError("alphabet mismatch between STSList objects")
-    alphabet = list(provider.alphabet)
+    alphabet = [provider.alphabet[code] for code in provider_codes]
+    labels = None if provider.labels is None else [provider.labels[code] for code in provider_codes]
+    cpal = (
+        [provider.cpal[code] for code in provider_codes]
+        if provider.cpal is not None and all(code < len(provider.cpal) for code in provider_codes)
+        else None
+    )
     from .seqformat import _collision_free_marker
 
     # The combined object declares external marker slots, including padding.
@@ -491,8 +509,8 @@ def _combine_sequences(first: STSList, second: STSList) -> STSList:
     return STSList(
         data=np.vstack([pad(first_data), pad(second_data)]),
         alphabet=alphabet,
-        labels=None if provider.labels is None else list(provider.labels),
-        cpal=None if provider.cpal is None else list(provider.cpal),
+        labels=labels,
+        cpal=cpal,
         xtlab=None,
         xtstep=first.xtstep,
         tick_last=first.tick_last,

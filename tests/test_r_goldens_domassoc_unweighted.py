@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from r_goldens_utils import R_DIFFERENCE_ATOL, load_golden
+from r_goldens_utils import R_DIFFERENCE_ATOL, assert_structural_poisson_reference, load_golden
 
 import traminex as tx
 
@@ -50,7 +50,12 @@ def _r(method: str, kind: str) -> pd.DataFrame:
 
 @pytest.mark.parametrize("method", sorted(OPTIONS))
 def test_weighted_false_gives_r_values_without_weights(method: str) -> None:
-    ours = tx.seqdomassoc(_domains(), diss_dom=DISS, weighted=False, **OPTIONS[method])
+    ours = tx.seqdomassoc(
+        _domains(), diss_dom=DISS, weighted=False, cross_table=True, **OPTIONS[method]
+    )
+    if method == "eq.group":
+        assert_structural_poisson_reference(ours, "unweighted", method)
+        return
     expected = _r(method, "unweighted")
     for column in ["df", "LRT", "v"]:
         np.testing.assert_allclose(

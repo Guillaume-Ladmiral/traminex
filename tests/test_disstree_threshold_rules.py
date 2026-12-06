@@ -48,7 +48,16 @@ def test_threshold_rule_and_assignment_match_r(base):
     rules = disstree_get_rules(tree)
 
     assert tree.root.split.breaks == float(expected["breaks"])
-    assert " || ".join(rules) == expected["rules"]
     profile = pd.DataFrame({"inc": [float(token) for token in expected["profile"].split(" ")]})
     expected_assign = [float(token) for token in expected["assign"].split(" ")]
-    assert disstree_assign(rules, profile).tolist() == expected_assign
+    r_rules = expected["rules"].split(" || ")
+    # TX-INT-20261122-008: where R's 5-digit threshold sends a training value of the left
+    # leaf to the right rule (31415926.5 prints as 31415926), traminex's rule reproduces the
+    # fitted partition instead; elsewhere it is R's text and assignment.
+    if disstree_assign(r_rules, pd.DataFrame({"inc": [value]})).tolist() == [1.0]:
+        assert rules == r_rules
+        assert disstree_assign(rules, profile).tolist() == expected_assign
+    else:
+        assert rules != r_rules
+        assigned = disstree_assign(rules, predictor).tolist()
+        assert assigned == [1.0] * 6 + [2.0] * 6

@@ -35,6 +35,9 @@ Examples:
 - seqindic(x, with_missing=False)
 - seqnum(x, with_missing=False)
 - seqtrate(x, include_missing=False)
+- seqplot(x, include_missing=False) — accepted through `**kwargs` and passed to the plot type
+  that takes it; for the types d, Ht, dH, mt and ms it also decides whether the legend lists
+  "missing", as R's `with.missing` does (TX-INT-20261122-076).
 - seqdist(x, with_missing=True) — accepted through `**kwargs`, and
   **mandatory** when the sequences contain missing values: otherwise seqdist
   raises `ValueError: with_missing must be true when sequences contain missing
@@ -183,7 +186,7 @@ D_raw = seqdist(x, method="OM", subm="TRATE", norm=None)
 
 - `traminex.api_manifest.PUBLIC_API`, runtime `traminex.__all__`, and the root
   review stub are the same ordered 226-name list.
-- The package version is 0.2.3 and is derived from installed metadata.
+- The package version is 0.3.0 and is derived from installed metadata.
 - Bare `mypy` checks the complete configured package module set. Installed wheels expose inline
   annotations through `traminex/py.typed`; the separate `stubs/` tree is a
   bidirectional review gate and is not installed as a competing package.
@@ -203,3 +206,41 @@ D_raw = seqdist(x, method="OM", subm="TRATE", norm=None)
   names in such a submodule, import them from it
   (`from traminex.seqtree import seqtree_fit`) or use
   `importlib.import_module("traminex.seqtree")`.
+
+## Row identities
+
+Every constructor and conversion that produces an `STSList` (direct construction,
+`seqdef`, `seqformat`, `seqdef_from_long` and the others), and every assignment of a
+whole `.ids` list, applies one rule (2026-11-22, TX-INT-20261122-002; it replaces the
+2026-11-17 rule of TX-AUD-20261117-001, which compared Python text only). One
+nonmissing ID per row, unique three ways:
+
+- as values: `[1, 1.0]` and `[True, 1]` collide;
+- as R's text, the `as.character` that `row.names<-` applies: `[1, "1"]`,
+  `[1.0, "1"]`, `[True, "TRUE"]`, `[np.inf, "Inf"]`, `[0.1 + 0.2, 0.3]` (15 significant
+  digits) and `[100000.0, "1e+05"]` collide, and live R 4.6.2 refuses each of them
+  ("duplicate 'row.names' are not allowed");
+- as Python's `str`, the key the sibling libraries join on: `[True, "True"]` and
+  `[1.0, "1.0"]` collide, though R accepts them (its text is `"TRUE"`/`"True"` and
+  `"1"`/`"1.0"`). These refusals are recorded as a divergence.
+
+A Python `int` is exact, as R's integers are, so `[100000, "1e+05"]` and distinct large
+integers such as `2**53` and `2**53 + 1` stay valid. IDs keep their types and order;
+NumPy scalars become the equal Python scalars (`numpy.int64(3)` becomes `3`), so the IDs
+of every constructor serialize to JSON. A missing ID is refused: `None`, `pd.NA` and
+`pd.NaT` as R refuses `NA`, and `NaN` too, although R accepts a numeric `NaN` as the row
+name `"NaN"`, because `NaN` is how pandas and NumPy write a missing number. Empty text is
+a valid distinct ID. No constructor silently renumbers colliding input: where R's
+`seqformat` makes a duplicated row label unique (`"a"`, `"a.1"`), traminex refuses it.
+
+As R's `seqdecomp` does, a one-column array or list of compressed sequences without row
+labels is labelled `"[1]"`, `"[2]"`, ... by `seqdef` and `seqformat`; a data frame keeps
+its index.
+
+Internal row selectors preserve IDs, weights and order. Repeated selections keep the
+first typed ID and suffix later copies, avoiding every existing label in both text keys:
+selecting `p, p, p.1` gives `p, p.2, p.1`, as R data-frame subsetting makes unique row
+names. Manual reconstruction must supply valid unique IDs. The regressions are in
+`tests/test_row_identity_contract.py`. Consumers still own join cardinality checks and
+must not assume this constructor validation repairs joins on previously built or
+externally modified data.

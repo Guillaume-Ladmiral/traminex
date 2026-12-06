@@ -62,3 +62,6 @@ Makefile text eol=lf
 # anything below these directories even when a filename matches a text rule.
 SOURCES/TraMineR/**       -text
 SOURCES/TraMineRextras/** -text
+
+# The retained ordinal example has a byte-level SHA-256 manifest.
+ordinal_sequence_distances_2026-11-24/** -text

@@ -271,3 +271,70 @@ def test_dissindic_matches_live_r():
             rtol=0,
             atol=R_GOLDEN_ATOL,
         )
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e305, 1e308, 1e-305])
+def test_weighted_projection_keeps_mass_and_frequency_degrees_of_freedom(scale):
+    from traminex import dissindic, gower_matrix
+
+    locations = np.array([0, 1, 2, 3, 7, 10])
+    distances = np.abs(locations[:, None] - locations) / 10
+    groups = np.repeat([0, 1], 3)
+    weights = np.full(6, scale)
+    model = dissmfacw(distances, {"group": groups}, weights=weights, nperm=1)
+    total = np.triu(distances).sum() / 6
+    within = sum(np.triu(distances[block, block]).sum() / 3 for block in (slice(0, 3), slice(3, 6)))
+    explained = total - within
+    np.testing.assert_allclose(model.pseudo_R2, [explained / total] * 2, rtol=1e-12)
+    np.testing.assert_allclose(model.SS, [explained * scale] * 2, rtol=1e-12, atol=0)
+    expected_f = float((np.longdouble(6) * scale - 2) * explained / within)
+    np.testing.assert_allclose(model.pseudo_F, [expected_f] * 2, rtol=1e-12)
+    centering = np.eye(6) - np.full((6, 6), 1 / 6)
+    gram = centering @ (-distances / 2) @ centering
+    np.testing.assert_allclose(
+        gower_matrix(distances, squared=False, weights=weights), gram, rtol=0, atol=1e-14
+    )
+    indicators = dissindic(distances, groups, weights=weights)
+    expected_gain = np.array([gram[groups == level, i].mean() for i, level in enumerate(groups)])
+    np.testing.assert_allclose(indicators["gain"], expected_gain, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(
+        indicators["marginality"], gram.diagonal() - expected_gain, rtol=0, atol=1e-14
+    )
+
+
+@pytest.mark.parametrize("major", [4.0, 1e308, np.nextafter(0.0, 1.0)])
+def test_indicators_keep_the_local_mean_of_an_entirely_rare_group(major):
+    from traminex import dissindic
+
+    locations = np.array([0, 1, 2, 3, 7, 10])
+    distances = np.abs(locations[:, None] - locations) / 10
+    groups = np.repeat([0, 1], 3)
+    weights = [major] * 3 + [np.nextafter(0.0, 1.0)] * 3
+    mass = np.array(weights, dtype=np.longdouble)
+    center = np.eye(6) - mass[None, :] / mass.sum()
+    gram = center @ (-distances / 2) @ center.T
+    expected = np.array([gram[groups == group, i].mean() for i, group in enumerate(groups)])
+    actual = dissindic(distances, groups, weights=weights)
+    np.testing.assert_allclose(actual["gain"], expected, rtol=1e-13, atol=1e-15)
+
+
+@pytest.mark.parametrize(
+    "length,frequency", [(1e145, 1e30), (1e-110, 1e-130), (1e160, 1.0), (1e-170, 1.0)]
+)
+def test_projection_squares_and_weights_before_float_output(length, frequency):
+    from traminex import dissindic
+
+    position = np.array([0, 1, 2, 3, 7, 10]) / 10
+    groups = np.repeat([0, 1], 3)
+    distances = np.abs(position[:, None] - position)
+    model = dissmfacw(
+        distances * length, {"group": groups}, weights=[frequency] * 6, squared=True, nperm=1
+    )
+    offset = np.array([position[groups == k].mean() - position.mean() for k in groups])
+    expected_r2 = np.dot(offset, offset) / np.sum((position - position.mean()) ** 2)
+    np.testing.assert_allclose(model.pseudo_R2, expected_r2, rtol=1e-12)
+    scale = np.longdouble(length) ** 2
+    with np.errstate(over="ignore", under="ignore"):
+        expected_gain = np.asarray(offset * (position - position.mean()) * scale, dtype=float)
+    actual = dissindic(distances * length, groups, weights=[frequency] * 6, squared=True)
+    np.testing.assert_allclose(actual["gain"], expected_gain, rtol=1e-12, atol=0)

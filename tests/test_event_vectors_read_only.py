@@ -104,3 +104,26 @@ def test_building_a_seqelist_does_not_freeze_the_caller_s_vectors():
     ids.append("2")
     np.testing.assert_array_equal(rebuilt.time, [0.0, 1.0])
     assert rebuilt.id == ["1", "1"]
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_unbound_or_numpy_writes_cannot_change_events_or_their_timeline(flat):
+    events = (
+        tx.seqecreate(id=[1, 1, 2], timestamp=[0, 1, 0], event=["A", "B", "A"])
+        if flat
+        else _events()
+    )
+    id_values = list(events.id)
+    for instance in (events, copy.deepcopy(events), pickle.loads(pickle.dumps(events))):
+        list.append(instance.label, "C")
+        list.__setitem__(instance.id, 1, "another person")
+        times = instance.time
+        times.setflags(write=True)
+        times[0] = np.nan
+        assert instance.id == id_values
+        assert instance.label == ["A", "B", "A"]
+        np.testing.assert_array_equal(instance.time, [0, 1, 0])
+        assert tx.frequent_events(instance) == [("A", 2, 2 / 3), ("B", 1, 1 / 3)]
+        if flat:
+            mined = tx.seqefsub(instance, str_subseq=["(A)", "(B)", "(A)-(B)"])
+            np.testing.assert_equal(mined.data["Support"].to_numpy(), [1, 0.5, 0.5])

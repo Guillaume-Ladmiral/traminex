@@ -45,3 +45,20 @@ def test_zero_weight_representative_matches_r():
         result["statistics"][COLUMNS].to_numpy(), expected, rtol=1e-12, atol=R_GOLDEN_ATOL
     )
     np.testing.assert_allclose(result["quality"], rows["quality"][0], rtol=1e-12)
+
+
+def test_representative_statistics_use_finite_relative_weights_at_exponent_extremes():
+    points = np.array([0, 1, 2, 3, 7, 10])
+    distances = np.abs(points[:, None] - points) / 10
+    for scale in (1.0, 1e305, 1e308, np.nextafter(0.0, 1.0)):
+        result = dissrep(distances, weights=np.full(6, scale), nrep=2)
+        np.testing.assert_equal(result["representatives"], [0, 2])
+        table = result["statistics"]
+        np.testing.assert_allclose(table["MD"], [0.05, 0.35, 0.25])
+        np.testing.assert_allclose(table["na(%)"], np.array([1, 2, 3]) * 100 / 3)
+        np.testing.assert_allclose(result["quality"], -7 / 23)
+        np.testing.assert_equal(result["scores"], np.full(6, scale))
+        assert result["metadata"]["weights_sum"] == float(np.longdouble(6) * scale)
+        np.testing.assert_allclose(
+            table["SD"].iloc[-1], float(np.longdouble(1.5) * scale), rtol=1e-15, atol=0
+        )

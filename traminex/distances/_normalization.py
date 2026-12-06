@@ -38,7 +38,10 @@ from ._spells import spell_length_power
 
 # TraMineR norm names -> integer code (distancecalculator.h switch).
 _NORM_CODES = {"maxlength": 1, "gmean": 2, "maxdist": 3, "yujianbo": 4}
-# Friendly aliases matching the classic-OM spelling used elsewhere in traminex.
+# seqdist's aliases: "length" for maxlength and "max" for maxdist. The low-level
+# pairwise uses "length" with another meaning for OM, LCS, LCP and RLCP (the raw
+# distance over the longer length, or over l1 + l2 for the LCS family;
+# docs/DISTANCES_NORMALIZATION.md), so the two vocabularies differ (ADD-01).
 _NORM_ALIASES = {"length": "maxlength", "max": "maxdist"}
 # TraMineR's method-specific ``norm="auto"`` choices (seqdist.R lines 317-326).
 _AUTO_TARGETS = {
@@ -61,8 +64,10 @@ def resolve_norm_code(method: str, norm) -> int:
     """
     if norm is None:
         return 0
-    n = str(norm).strip().lower()
-    if n in ("none", ""):
+    # Case-insensitive like seqdist, but no trimming and no empty spelling: seqdist
+    # refuses " maxdist " and "" (batch-9 review M-4; TX-INT-20261122-058).
+    n = str(norm).lower()
+    if n == "none":
         return 0
     if n == "auto":
         n = _AUTO_TARGETS.get(method.upper(), _AUTO_TARGET)

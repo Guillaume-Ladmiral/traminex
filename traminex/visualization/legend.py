@@ -8,7 +8,7 @@ from .palette import _state_color, ensure_cmap
 from .utils import _close_new_figures_on_error, _legend_with_labels, legend_figure
 
 
-def _legend_entries(x, cmap=None) -> tuple[list[str], list]:
+def _legend_entries(x, cmap=None, *, with_missing: bool = True) -> tuple[list[str], list]:
     """R ``seqlegend``'s entries: state labels and colours, then "missing".
 
     As in ``seqlegend.R`` (``with.missing = "auto"``), each real state is named
@@ -25,7 +25,7 @@ def _legend_entries(x, cmap=None) -> tuple[list[str], list]:
     codes = _real_state_codes(x)
     labels = [str(names[code]) for code in codes]
     colors = [_state_color(cmap, code) for code in codes]
-    if x.nr_code is not None and np.any(np.asarray(x.data) == x.nr_code):
+    if with_missing and x.nr_code is not None and np.any(np.asarray(x.data) == x.nr_code):
         labels.append("missing")
         colors.append(_state_color(cmap, x.nr_code))
     return labels, colors
@@ -43,18 +43,37 @@ def state_legend(x, ax=None, *, ncol: int = 4):
     """
     if ax is None:
         ax = plt.gca()
-    return _draw_state_legend(x, ax, ncol=ncol)
+    return _draw_state_legend(x, ax, ncol=ncol, outside=False)
 
 
-def _draw_state_legend(x, ax, cmap=None, *, ncol: int = 4):
-    """Draw :func:`state_legend`'s entries on ``ax`` in the palette ``cmap`` a plot used."""
+def _draw_state_legend(
+    x, ax, cmap=None, *, ncol: int = 4, with_missing: bool = True, outside: bool = True
+):
+    """Draw :func:`state_legend`'s entries on ``ax`` in the palette ``cmap`` a plot used.
+
+    ``with_missing=False`` leaves out the "missing" entry, as R's seqplot does for
+    the types whose statistic excludes missing values (seqplot.R:441). With
+    ``outside`` (the renderers), the legend goes beside the plotting area (below the
+    panels of a grouped figure), as R draws it in its own region, instead of on top
+    of the data (reviewer item G10-12).
+    """
     import matplotlib.patches as mpatches
+    from matplotlib.figure import Figure
 
-    labels, colors = _legend_entries(x, cmap)
+    labels, colors = _legend_entries(x, cmap, with_missing=with_missing)
     patches = [mpatches.Patch(color=color, label=label) for label, color in zip(labels, colors)]
-    _legend_with_labels(
-        ax, patches, labels, ncol=min(ncol, len(patches)), fontsize="small", title="States"
-    )
+    options: dict = {"ncol": min(ncol, len(patches)), "fontsize": "small", "title": "States"}
+    if outside and isinstance(ax, Figure):
+        engine = ax.get_layout_engine() if hasattr(ax, "get_layout_engine") else None
+        if engine is not None and type(engine).__name__ == "ConstrainedLayoutEngine":
+            options["loc"] = "outside lower center"
+    elif outside:
+        options.update(loc="center left", bbox_to_anchor=(1.01, 0.5), ncol=1)
+    try:
+        _legend_with_labels(ax, patches, labels, **options)
+    except ValueError:  # matplotlib < 3.7 has no "outside" locations
+        options.pop("loc", None)
+        _legend_with_labels(ax, patches, labels, **options)
     return patches, labels
 
 

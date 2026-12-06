@@ -9,7 +9,14 @@ import numpy as np
 import pandas as pd
 
 from ._deprecated import _caller_stacklevel
-from .sequences import STSList, _remap_issues, _require_stslist, _validate_sequence_weights
+from .sequences import (
+    STSList,
+    _remap_issues,
+    _require_stslist,
+    _selected_sequence_ids,
+    _validate_sequence_weights,
+    _weight_sum_dtype,
+)
 
 
 class SeqStatDResult(dict[str, np.ndarray]):
@@ -81,6 +88,22 @@ def seqlength(
     return pd.DataFrame({"id": ids, "seqlength": arr})
 
 
+def _code_columns(data: np.ndarray, state_codes: Sequence[int]) -> np.ndarray:
+    """Each cell's column among ``state_codes`` (-1 for any other code), by one lookup.
+
+    Replaces a per-cell dictionary lookup in seqistatd and seqstatd (reviewer item
+    G6-07); a later duplicate code wins, as in the dictionary it replaced.
+    """
+    codes = np.asarray(data, dtype=np.int64)
+    known = [int(code) for code in state_codes]
+    top = max(int(codes.max(initial=-1)), max(known, default=-1))
+    lookup = np.full(top + 2, -1, dtype=np.int64)
+    for column, code in enumerate(known):
+        if code >= 0:
+            lookup[code] = column
+    return np.where(codes >= 0, lookup[np.clip(codes, 0, top + 1)], -1)
+
+
 @_require_stslist
 def seqistatd(x: STSList, *, include_missing: bool = False, prop: bool = False) -> np.ndarray:
     """State durations per sequence (counts or row proportions).
@@ -107,11 +130,7 @@ def seqistatd(x: STSList, *, include_missing: bool = False, prop: bool = False) 
     flat = x.data.ravel()  # shape (n * L,)
     row_idx = np.repeat(np.arange(x.nseq), x.seqlen)  # which sequence each element belongs to
     code_to_column = {code: column for column, code in enumerate(state_codes)}
-    columns = np.fromiter(
-        (code_to_column.get(int(code), -1) for code in flat),
-        dtype=int,
-        count=flat.size,
-    )
+    columns = _code_columns(flat, state_codes)
     represented = columns >= 0
     linear_idx = row_idx[represented] * K + columns[represented]
     counts = np.bincount(linear_idx, minlength=x.nseq * K).reshape(x.nseq, K).astype(int)
@@ -139,6 +158,33 @@ def seqistatd(x: STSList, *, include_missing: bool = False, prop: bool = False) 
     return proportions
 
 
+def _position_frequencies(x, weights, state_codes, include_missing, dtype):
+    """Return cross-sectional frequencies with the requested exponent range."""
+    L, K = x.seqlen, len(state_codes)
+    freq = np.zeros((L, K), dtype=dtype)
+    valid = np.zeros(L, dtype=float)
+    # Columns counted as states = R's statl: the real alphabet, plus nr when
+    # with.missing. Structural void is NEVER a state (R never adds void to
+    # statl), so it is excluded regardless of include_missing.
+    include_mask = np.array(
+        [code != x.void_code and (include_missing or code != x.nr_code) for code in state_codes],
+        dtype=bool,
+    )
+    all_columns = _code_columns(x.data, state_codes).T  # (L, n): one lookup for every cell
+    for t in range(L):
+        columns = all_columns[t]
+        represented = columns >= 0
+        freq[t] = _weighted_bincount(columns[represented], weights[represented], K, dtype)
+        s = freq[t, include_mask].sum()
+        valid[t] = float(s)
+        if s > 0:
+            freq[t, include_mask] /= s
+        else:
+            freq[t, include_mask] = np.nan
+        freq[t, ~include_mask] = 0.0
+    return freq, valid, include_mask
+
+
 @_require_stslist
 def seqstatd(
     x: STSList,
@@ -149,6 +195,10 @@ def seqstatd(
     weights: np.ndarray | None = None,
 ) -> SeqStatDResult:
     """Cross-sectional distributions, valid-state totals, and entropy.
+
+    Absolute float64 totals (ValidStates, nbseq) return positive infinity when
+    the result exceeds their range. Relative estimates use extended accumulators
+    if the weight total risks overflow.
 
     The mutable three-key mapping preserves the established Python ``L x K``
     frequency orientation. TraMineR result metadata is available as attributes.
@@ -170,7 +220,6 @@ def seqstatd(
         include_external_nr=include_missing,
         include_external_void=False,
     )
-    K = len(state_codes)
     n = x.nseq
     if not weighted:
         w_seq = np.ones(n, dtype=float)
@@ -182,40 +231,14 @@ def seqstatd(
         w_seq = np.ones(n, dtype=float)
     w_seq = _validate_sequence_weights(w_seq, n)
     result_weighted = bool(weighted and not np.all(w_seq == 1.0))
-    freq = np.zeros((L, K), dtype=float)
-    valid = np.zeros(L, dtype=float)
-    # Columns counted as states = R's statl: the real alphabet, plus nr when
-    # with.missing. Structural void is NEVER a state (R never adds void to
-    # statl), so it is excluded regardless of include_missing.
-    include_mask = np.array(
-        [code != x.void_code and (include_missing or code != x.nr_code) for code in state_codes],
-        dtype=bool,
+    sum_dtype = _weight_sum_dtype(w_seq, n)
+    freq, valid, include_mask = _position_frequencies(
+        x, w_seq, state_codes, include_missing, sum_dtype
     )
-    code_to_column = {code: column for column, code in enumerate(state_codes)}
-    data_T = x.data.T  # shape (L, n) — iterate over positions in the outer loop
-    for t in range(L):
-        col = data_T[t]  # shape (n,)
-        columns = np.fromiter(
-            (code_to_column.get(int(code), -1) for code in col),
-            dtype=int,
-            count=n,
-        )
-        represented = columns >= 0
-        freq[t] = np.bincount(
-            columns[represented],
-            weights=w_seq[represented],
-            minlength=K,
-        )
-        s = float(freq[t, include_mask].sum())
-        valid[t] = s
-        if s > 0:
-            freq[t, include_mask] /= s
-        else:
-            freq[t, include_mask] = np.nan
-        freq[t, ~include_mask] = 0.0
+    freq = np.asarray(freq, dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
         entropy_terms = np.where(freq > 0.0, freq * np.log(freq), 0.0)
-    ent = -np.sum(entropy_terms, axis=1)
+    ent = -np.sum(entropy_terms, axis=1) + 0.0  # 0.0, not -0.0, for one state (TX-INT-20261122-051)
     ent[valid == 0.0] = np.nan
     # Maximum entropy is the entropy of a uniform distribution over statl, i.e.
     # the number of state columns counted (real alphabet, + nr when with.missing).
@@ -251,7 +274,7 @@ def seqstatd(
         freq,
         valid,
         ent,
-        nbseq=float(w_seq.sum()),
+        nbseq=float(w_seq.sum(dtype=sum_dtype)),
         weighted=result_weighted,
         norm=norm,
         xtlab=xtlab,
@@ -298,7 +321,7 @@ def _subset_seqtab_rows(
         void_code=x.void_code,
         weights=subset_weights,
         start=x.start,
-        ids=None if x.ids is None else [x.ids[int(index)] for index in rows],
+        ids=_selected_sequence_ids(x.ids, rows),
         missing_color=x.missing_color,
         issues=_remap_issues(x.issues, rows),
     )
@@ -409,7 +432,9 @@ def seqtab(
     leaves out the sequences that hold a missing cell (void padding does not
     count). ``weighted=False`` ignores both attached and explicit weights. Python deliberately rejects
     logical, fractional, empty, and malformed rank values rather than relying
-    on R's permissive indexing coercions.
+    on R's permissive indexing coercions. A selected pattern count larger than
+    float64 raises OverflowError because the representative requires a finite
+    case weight. Rescale the input weights before requesting such a rank.
     """
     if not isinstance(x, STSList):
         raise TypeError("x must be an STSList state sequence object")
@@ -482,11 +507,16 @@ def seqtab(
     unique_labels, first_index, inverse = np.unique(
         sequence_labels, return_index=True, return_inverse=True
     )
-    counts = np.bincount(
-        inverse,
-        weights=effective_weights,
-        minlength=len(unique_labels),
-    ).astype(float)
+    # R's tapply(weights, seqlist, sum): long-double sums in data order, so an
+    # exact tie such as 0.1 + 0.2 + 0.3 against 0.6 stays a tie (TX-INT-20261122-073).
+    from ._rsum import r_group_sums, r_sum
+
+    dtype = _weight_sum_dtype(effective_weights, effective_weights.size)
+    if dtype == np.float64:
+        counts = r_group_sums(np.ravel(inverse), effective_weights, len(unique_labels))
+    else:
+        counts = np.zeros(len(unique_labels), dtype=dtype)
+        np.add.at(counts, np.ravel(inverse), effective_weights)
     if sort and len(unique_labels):
         from ._categorical_order import r_character_order
 
@@ -510,16 +540,24 @@ def seqtab(
     counts = counts[order]
     first_index = first_index[order]
 
-    full_total = float(effective_weights.sum())
-    if full_total != 0:
-        percentages = counts / full_total * 100.0
+    full_total = r_sum(effective_weights)  # R's nbseq: sum(weights)
+    # R divides by the rounded sum of the sorted pattern counts. Preserve its
+    # rounding for ordinary data and extend the exponent range at overflow.
+    frequency_total = r_sum(counts) if dtype == np.float64 else counts.sum()
+    if frequency_total != 0:
+        percentages = counts / frequency_total * 100.0
     else:
         percentages = np.full_like(counts, np.nan)
     resolved_idxs = _resolve_seqtab_idxs(idxs, len(unique_labels))
     selected_positions = np.asarray([rank - 1 for rank in resolved_idxs], dtype=int)
     selected_labels = unique_labels[selected_positions]
     selected_counts = counts[selected_positions]
-    selected_percentages = percentages[selected_positions]
+    if np.any(selected_counts > np.finfo(float).max):
+        raise OverflowError(
+            "selected representative count exceeds float64; rescale the case weights"
+        )
+    selected_counts = selected_counts.astype(float, copy=False)
+    selected_percentages = percentages[selected_positions].astype(float, copy=False)
 
     first_positions = np.asarray(first_index, dtype=int)
     representative_positions = first_positions[selected_positions]
@@ -624,6 +662,16 @@ def seqtransn(
     return trans
 
 
+def _weighted_bincount(codes: np.ndarray, weights: np.ndarray, size: int, dtype) -> np.ndarray:
+    if dtype == np.float64:
+        return np.bincount(codes, weights=weights, minlength=size).astype(float, copy=False)
+    # np.bincount accepts double weights only; perform the addition in the
+    # extended accumulator when the resulting float64 margin could overflow.
+    counts = np.zeros(size, dtype=dtype)
+    np.add.at(counts, codes, weights)
+    return counts
+
+
 def _transition_count_matrix(x: STSList, *, normalize: bool = False) -> np.ndarray:
     """Dataset-level transition count matrix (K×K); private (not R ``seqtransn``).
 
@@ -650,11 +698,12 @@ def _transition_count_matrix(x: STSList, *, normalize: bool = False) -> np.ndarr
         real_pair = (a != x.void_code) & (b != x.void_code)
         a, b, w_full = a[real_pair], b[real_pair], w_full[real_pair]
     idx = a * K + b
-    M = np.bincount(idx, weights=w_full, minlength=K * K).astype(float).reshape(K, K)
+    M = _weighted_bincount(idx, w_full, K * K, _weight_sum_dtype(w_full, idx.size)).reshape(K, K)
     if normalize:
         row_sums = M.sum(axis=1, keepdims=True)
         M = np.divide(M, row_sums, out=np.zeros_like(M), where=row_sums > 0)
-    return M
+    with np.errstate(over="ignore"):
+        return M.astype(float, copy=False)
 
 
 @_require_stslist
@@ -683,14 +732,14 @@ def entropy(x: STSList, *, normalized: bool = True) -> float:
     if x.void_code is not None:
         state_cell = vals != x.void_code
         vals, w_full = vals[state_cell], w_full[state_cell]
-    counts = np.bincount(vals, weights=w_full, minlength=len(x.alphabet)).astype(float)
+    counts = _weighted_bincount(vals, w_full, len(x.alphabet), _weight_sum_dtype(w_full, vals.size))
     total = counts.sum()
     if total <= 0:
         return 0.0
     # A zero frequency contributes 0, as R's entropy.R:5-7 drops it; adding a
     # constant inside the log biased uniform data below 1 (TX-AUD-20261010-095).
     p = counts[counts > 0] / total
-    H = float(-np.sum(p * np.log(p)))
+    H = float(-np.sum(p * np.log(p))) + 0.0  # 0.0, not -0.0, for one state (TX-INT-20261122-051)
     if normalized:
         return H / float(np.log(K))
     return H

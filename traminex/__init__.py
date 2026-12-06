@@ -36,13 +36,25 @@ def _distribution_owns(distribution: _metadata.Distribution, init_file: Path) ->
 
     try:
         direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
-    except ValueError:
+        if not isinstance(direct_url, dict):
+            return False
+        info = direct_url.get("dir_info")
+        source = direct_url.get("url")
+        if (
+            not isinstance(info, dict)
+            or info.get("editable") is not True
+            or not isinstance(source, str)
+        ):
+            return False
+        url = urlparse(source)
+        if url.scheme != "file" or url.netloc not in ("", "localhost"):
+            return False
+        tree = Path(url2pathname(url.path))
+        return tree.is_absolute() and (tree / "traminex" / "__init__.py").resolve() == init_file
+    except (ValueError, OSError, RuntimeError):
+        # Unreadable metadata, an invalid URL/path, or a symlink loop cannot
+        # establish editable ownership. The imported tree supplies its version.
         return False
-    url = urlparse(str(direct_url.get("url", "")))
-    if url.scheme != "file" or not direct_url.get("dir_info", {}).get("editable"):
-        return False
-    tree = Path(url2pathname(url.path))
-    return (tree / "traminex" / "__init__.py").resolve() == init_file
 
 
 def _resolve_version() -> str:

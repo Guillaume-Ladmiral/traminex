@@ -137,3 +137,32 @@ def test_seqdecomp_preserves_seqconc_metadata_and_seqdim_integration() -> None:
     actual = seqdecomp(compressed, var="Trajectory")
     assert tuple(actual.row_names) == ("person-1", "person-2")
     np.testing.assert_array_equal(seqdim(compressed), [2, 2])
+
+
+@pytest.mark.parametrize("selector", [1, np.int64(1), [1], [np.int32(1)], "Renamed", ["Renamed"]])
+def test_seqdecomp_selects_the_compressed_column_by_position_or_name(selector):
+    data = pd.DataFrame([["A", "B"], ["B", "A"]], index=["case-2", "case-1"])
+    compressed = seqconc(data, vname="Renamed")
+    decoded = seqdecomp(compressed, var=selector)
+    np.testing.assert_array_equal(decoded, [["A", "B"], ["B", "A"]])
+    assert tuple(decoded.row_names) == ("case-2", "case-1")
+    assert tuple(decoded.column_names) == ("[1]", "[2]")
+
+
+@pytest.mark.parametrize(
+    ("selector", "message"),
+    [
+        (2, "undefined columns selected"),
+        (np.int32(2), "undefined columns selected"),
+        (0, "length of row dimnames does not equal the output extent"),
+        (-1, "'var' must be a vector of positive integers or strings"),
+        ("Sequence", "undefined columns selected"),
+        ([1, 1], "length of row dimnames does not equal the output extent"),
+        (["Renamed", "Renamed"], "length of row dimnames does not equal the output extent"),
+    ],
+)
+def test_seqdecomp_refuses_invalid_compressed_column_selections(selector, message):
+    compressed = seqconc([["A", "B"], ["B", "A"]], vname="Renamed")
+    with pytest.raises(ValueError) as exc:
+        seqdecomp(compressed, var=selector)
+    assert str(exc.value) == message

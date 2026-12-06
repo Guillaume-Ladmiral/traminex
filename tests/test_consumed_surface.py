@@ -24,7 +24,7 @@ ROWS = ROW.findall(DOC)
 
 
 def test_the_table_lists_each_path_once() -> None:
-    assert len(ROWS) == 19
+    assert len(ROWS) == 20
     assert len({(module, name) for module, name, _ in ROWS}) == len(ROWS)
 
 

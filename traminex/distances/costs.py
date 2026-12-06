@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..sequences import STSList, _validate_sequence_weights
+from ..sequences import STSList, _validate_sequence_weights, _weight_sum_dtype
 from ._validation import check_costs_requested, validate_smooth_window
 from .python_kernels import _validate_dense_sequence_matrix, _warn_cost_quality
 
@@ -33,8 +33,9 @@ class SeqCostMatrix:
         return self.values.ndim
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
-        out = np.asarray(self.values, dtype=dtype)
-        return out.copy() if copy is True else out
+        if copy is None:
+            return np.asarray(self.values, dtype=dtype)
+        return np.array(self.values, dtype=dtype, copy=copy)
 
     def __getitem__(self, key):
         return self.values[key]
@@ -180,6 +181,11 @@ def _seqcost_gower(
         for index in indices:
             values = raw_columns[index]
             if component in {"asymm", "symm"}:
+                if isinstance(frame[columns[index]].dtype, pd.CategoricalDtype):
+                    # A factor's levels are coded 1 and 2; daisy takes a two-level factor
+                    # as a binary variable, its first level 0 (TX-INT-20261122-018).
+                    values = values - 1.0
+                    raw_columns[index] = values
                 observed = values[~pd.isna(values)]
                 unique = np.unique(observed)
                 if unique.size > 2 or not np.all(np.isin(unique, [0.0, 1.0])):
@@ -212,8 +218,10 @@ def _seqcost_gower(
         elif weights.ndim != 1 or weights.size != nfeatures:
             raise ValueError("feature weights must have length equal to the number of columns")
 
-    numerator = np.zeros((nrows, nrows), dtype=float)
-    denominator = np.zeros((nrows, nrows), dtype=float)
+    dtype = _weight_sum_dtype(np.abs(weights), nfeatures)
+    weights = weights.astype(dtype, copy=False)
+    numerator = np.zeros((nrows, nrows), dtype=dtype)
+    denominator = np.zeros((nrows, nrows), dtype=dtype)
     for index, kind in enumerate(feature_types):
         values = np.asarray(raw_columns[index], dtype=float)
         missing = pd.isna(values)
@@ -247,7 +255,7 @@ def _seqcost_gower(
         where=denominator != 0,
     )
     np.fill_diagonal(result, 0.0)
-    return result
+    return np.asarray(result, dtype=float)
 
 
 def _seqcost_indels(
@@ -274,16 +282,17 @@ def _seqcost_indels(
             sequence_weights = np.ones(seqdata.nseq, dtype=float)
         if sequence_weights.ndim != 1 or sequence_weights.shape[0] != seqdata.nseq:
             raise ValueError(f"sequence weights must have length {seqdata.nseq}")
-        all_counts = np.zeros(len(seqdata.alphabet), dtype=float)
+        dtype = _weight_sum_dtype(sequence_weights, seqdata.data.size)
+        all_counts = np.zeros(len(seqdata.alphabet), dtype=dtype)
         for row in range(seqdata.nseq):
-            all_counts += sequence_weights[row] * np.bincount(
+            all_counts += dtype(sequence_weights[row]) * np.bincount(
                 seqdata.data[row], minlength=len(seqdata.alphabet)
             )
-        total = float(all_counts.sum())
+        total = all_counts.sum()
         if total == 0:
             frequencies = np.full(len(state_codes), np.nan, dtype=float)
         else:
-            frequencies = all_counts[list(state_codes)] / total
+            frequencies = np.asarray(all_counts[list(state_codes)] / total, dtype=float)
 
     frequencies = np.where(np.isnan(frequencies), 1.0, frequencies)
     if method == "INDELSLOG":
@@ -361,17 +370,21 @@ def _seqcost_trate_time(
 def _apply_fixed_missing_cost(
     costs: np.ndarray, miss_cost: float | Sequence[float], nstates: int
 ) -> None:
-    values = np.asarray(miss_cost, dtype=float)
-    if values.ndim == 0 or values.size == 1:
-        values = np.full(nstates - 1, float(values.reshape(-1)[0]), dtype=float)
-    elif values.ndim != 1 or values.size != nstates - 1:
-        raise ValueError(f"miss_cost must be scalar or have length {nstates - 1}")
+    # R assigns miss.cost to the missing state's row and column of the (K, K, T) cost
+    # array (seqcost.R:267-270): the values are recycled column-major over those
+    # (K - 1) x T cells, and a length that does not divide them stops (reviewer G4B-02).
+    values = np.asarray(miss_cost, dtype=float).ravel(order="F")
+    slices = 1 if costs.ndim == 2 else costs.shape[2]
+    cells = (nstates - 1) * slices
+    if values.size == 0 or cells % values.size:
+        raise ValueError("number of items to replace is not a multiple of replacement length")
+    filled = np.resize(values, cells).reshape(slices, nstates - 1).T
     if costs.ndim == 2:
-        costs[-1, :-1] = values
-        costs[:-1, -1] = values
+        costs[-1, :-1] = filled[:, 0]
+        costs[:-1, -1] = filled[:, 0]
     else:
-        costs[-1, :-1, :] = values[:, None]
-        costs[:-1, -1, :] = values[:, None]
+        costs[-1, :-1, :] = filled
+        costs[:-1, -1, :] = filled
 
 
 def seqcost(
@@ -476,6 +489,12 @@ def seqcost(
             feature_weights=feature_weights,
             feature_type=feature_type,
         )
+        if np.isnan(costs).any():
+            # R's checkcost stops on the undefined costs (reviewer item G4B-03).
+            raise ValueError(
+                "missing value where TRUE/FALSE needed: no positive-weight feature is observed "
+                "for both states of some pair, so their FEATURES cost is undefined"
+            )
         indel = 0.5 * float(np.max(costs))
     elif method in {"INDELS", "INDELSLOG"}:
         indel, costs = _seqcost_indels(
@@ -597,7 +616,7 @@ def trate_substitution_matrix(
     b = seqmat[:, 1:]
     if validated_weights is not None:
         # accumulate weighted transitions
-        counts = np.zeros((K, K), dtype=float)
+        counts = np.zeros((K, K), dtype=_weight_sum_dtype(validated_weights, seqmat.size))
         for i in range(seqmat.shape[0]):
             idx = a[i] * K + b[i]
             np.add.at(counts, np.unravel_index(idx, (K, K)), validated_weights[i])
@@ -669,12 +688,13 @@ def _trate_substitution_matrix_rows(
     K = int(n_states)
     if K < 0:
         raise ValueError("n_states must be non-negative")
-    counts = np.zeros((K, K), dtype=float)
     if weights is None:
         row_weights = np.ones(len(rows), dtype=float)
     else:
         row_weights = _validate_sequence_weights(weights, len(rows))
 
+    dtype = _weight_sum_dtype(row_weights, sum(len(row) for row in rows))
+    counts = np.zeros((K, K), dtype=dtype)
     flat = counts.reshape(-1)
     for row, weight in zip(rows, row_weights):
         sequence = np.asarray(row, dtype=np.int64)
@@ -811,6 +831,8 @@ def gower_distance(
     - numeric/interval: d = |x_i - x_j| / range_f (zero-range columns are dropped);
       observed values must be finite.
     - ordinal: values mapped to level ranks scaled to [0,1], then treated as numeric.
+    - ordratio: values replaced by their ranks (ties at the mean rank), then treated as
+      numeric, as ``cluster::daisy`` treats them.
     - nominal/factor: d = 0 if equal else 1.
     - asymmetric binary ("asymm"): d = 0/1, but joint absence (both 0) sets delta=0.
       Observed values must be 0 or 1.
@@ -825,8 +847,8 @@ def gower_distance(
         Finite, non-negative per-feature weights (default all 1), with at
         least one positive weight. Must be one-dimensional with length F.
     types : sequence of str | None
-        Per-feature type in {"numeric"/"interval", "ordinal", "nominal"/"factor",
-        "asymm"}. Defaults to all "numeric".
+        Per-feature type in {"numeric"/"interval", "ordratio", "ordinal",
+        "nominal"/"factor", "asymm"}. Defaults to all "numeric".
     ordinal_levels : sequence of sequence | None
         Ordered level lists for the ordinal columns (in ordinal-column order). If omitted,
         levels are inferred as the sorted unique values.
@@ -870,6 +892,10 @@ def gower_distance(
             comparable = (~miss)[:, None] & (~miss)[None, :]
             if t in ("numeric", "interval", "ordratio"):
                 x = np.asarray(np.where(miss, np.nan, col), dtype=float)
+                if t == "ordratio":
+                    # daisy ranks a ratio-scaled ordinal variable, ties at their mean rank
+                    # (TX-INT-20261122-060); missing values keep no rank.
+                    x = pd.Series(x).rank(method="average").to_numpy(dtype=float)
                 miss = np.isnan(x)
                 comparable = (~miss)[:, None] & (~miss)[None, :]
                 observed = x[~np.isnan(x)]
@@ -959,14 +985,14 @@ def future_costs(
         return 0.0, np.zeros((K, K), dtype=float)
     a = seqmat[:, :-1]
     b = seqmat[:, 1:]
-    counts = np.zeros((K, K), dtype=float)
+    counts = np.zeros((K, K), dtype=_weight_sum_dtype(validated_weights, seqmat.size))
     if validated_weights is not None:
         for i in range(seqmat.shape[0]):
             np.add.at(counts, (a[i], b[i]), validated_weights[i])
     else:
         np.add.at(counts, (a.ravel(), b.ravel()), 1.0)
     row_sums = counts.sum(axis=1, keepdims=True)
-    T = np.divide(counts, row_sums, out=np.zeros_like(counts), where=row_sums > 0)
+    T = np.divide(counts, row_sums, out=np.zeros_like(counts, dtype=float), where=row_sums > 0)
     col_sums = T.sum(axis=0)
     # Pdot = 1 / colSums, with zero columns contributing 0 (R: cs[cs==0] <- Inf)
     pdot = np.where(col_sums == 0, 0.0, 1.0 / np.where(col_sums == 0, 1.0, col_sums))
@@ -1011,9 +1037,10 @@ def trate_substitution_matrix_timevarying(
         )
         return np.zeros((L, K, K), dtype=float)
     costs = np.zeros((L, K, K), dtype=float)
+    dtype = _weight_sum_dtype(validated_weights, 2 * n)
     for t in range(L):
         # build transitions impacting position t: previous and next
-        counts = np.zeros((K, K), dtype=float)
+        counts = np.zeros((K, K), dtype=dtype)
         if t > 0:
             a = seqmat[:, t - 1]
             b = seqmat[:, t]

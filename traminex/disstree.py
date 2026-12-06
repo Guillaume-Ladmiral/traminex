@@ -28,12 +28,15 @@ import pandas as pd
 
 from ._categorical_order import r_factor, r_string_to_double
 from ._deprecated import MISSING, resolve_deprecated_alias
+from ._rformat import r_as_character
 from ._rsum import r_sum as _r_sum
 from .diss import (
     _PRODUCT_BLOCK,
     DissAssocResult,
     _c_accumulate,
     _c_weighted_inertia_dist,
+    _mass_sum,
+    _replicate_counts,
     _resolve_weights,
     _tramineR_permutation,
     _weighted_inertia_contrib,
@@ -174,8 +177,29 @@ def _predictor_kind(col: pd.Series) -> _PredictorKind:
         return _PredictorKind(bool(col.cat.ordered), False, list(col.cat.categories))
     if pd.api.types.is_bool_dtype(col.dtype):
         return _PredictorKind(False, False, None)
+    if pd.api.types.is_datetime64_any_dtype(col.dtype):  # an unordered factor, as in R
+        return _PredictorKind(False, False, _date_levels(col))
     numeric = bool(pd.api.types.is_numeric_dtype(col.dtype))
     return _PredictorKind(numeric, numeric, None)
+
+
+def _predictor_values(col: pd.Series) -> np.ndarray:
+    """A predictor's values; dates as timestamps, so R's text names their levels.
+
+    NumPy's datetime64 reached the factor step as epoch nanoseconds, labelled
+    "1.5781824e+18"; R labels a Date or POSIXct level "2020-01-05" or
+    "2020-01-05 10:30:00" (TX-INT-20261122-054). Dates become that text, and
+    :func:`_predictor_kind` declares their levels in time order.
+    """
+    if pd.api.types.is_datetime64_any_dtype(col.dtype):
+        return np.asarray([r_as_character(value) for value in col.astype(object)], dtype=object)
+    return col.to_numpy()
+
+
+def _date_levels(col: pd.Series) -> List[str]:
+    """R's levels of a date predictor: its distinct values in time order, as text."""
+    distinct = col.dropna().drop_duplicates().sort_values()
+    return [str(r_as_character(value)) for value in distinct.astype(object)]
 
 
 def _node_factor(
@@ -236,7 +260,7 @@ def _group_factor_binary(
     :func:`_c_weighted_inter_inertia`) so that ties between a level subset and
     its complement resolve as in R.
     """
-    totpop = _r_sum(w[ind])
+    totpop = _mass_sum(w[ind])
     levels, codes = _node_factor(values, kind.declared_levels)
     if len(levels) <= 1:
         return None
@@ -248,21 +272,21 @@ def _group_factor_binary(
 
     grp_members: List[np.ndarray] = []
     level_masks: List[np.ndarray] = []
-    grp_size = np.zeros(nb_grp, dtype=float)
+    grp_size = np.zeros(nb_grp, dtype=w.dtype)
     for gi in range(nb_real):
         cond = codes == gi
         level_masks.append(cond)
         grp_members.append(ind[cond])
-        grp_size[gi] = _r_sum(w[ind[cond]])
+        grp_size[gi] = _mass_sum(w[ind[cond]])
     if has_na:
         grp_members.append(ind[na_mask])
-        grp_size[nb_grp - 1] = _r_sum(w[ind[na_mask]])
+        grp_size[nb_grp - 1] = _mass_sum(w[ind[na_mask]])
 
     # Triangular inertia matrix: diagonal = within-group weighted pairwise
     # sums (R: the C inertia times the group size), below-diagonal [j, i] =
     # between-group weighted inter-inertia. Non-finite case weights propagate
     # NaN/Inf as in R, so that arithmetic must not raise numpy warnings.
-    inertia_mat = np.zeros((nb_grp, nb_grp), dtype=float)
+    inertia_mat = np.zeros((nb_grp, nb_grp), dtype=w.dtype)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for gi in range(nb_grp):
             inertia_mat[gi, gi] = _c_weighted_inertia_dist(D, grp_members[gi], w) * grp_size[gi]
@@ -270,7 +294,7 @@ def _group_factor_binary(
                 inertia_mat[gj, gi] = _c_weighted_inter_inertia(
                     D, grp_members[gi], grp_members[gj], w
                 )
-        sc_res_all = _r_sum(np.diag(inertia_mat) / grp_size)
+        sc_res_all = _mass_sum(np.diag(inertia_mat) / grp_size)
     if np.isnan(sc_res_all) or np.isnan(current_sc_res):
         # R compares with `if (SCres > currentSCres)` (disstree.R:476), which
         # stops ("missing value where TRUE/FALSE needed") when either side is
@@ -287,7 +311,7 @@ def _group_factor_binary(
 
     def inertia_of(co: List[int], pop: float) -> float:
         # R: sum(inertiaMat[co, co]) / pop -- column-major, long double.
-        return _r_sum(inertia_mat[np.ix_(co, co)].ravel(order="F")) / pop
+        return _mass_sum(inertia_mat[np.ix_(co, co)].ravel(order="F")) / pop
 
     best_sc_res = current_sc_res
     best: Optional[Dict[str, Any]] = None
@@ -301,7 +325,7 @@ def _group_factor_binary(
         else:
             combos = list(combinations(all_groups, p))
         for co in combos:
-            popc = _r_sum(grp_size[list(co)])
+            popc = _mass_sum(grp_size[list(co)])
             popothc = totpop - popc
             if popc > min_size and popothc > min_size:
                 othc = [g for g in all_groups if g not in co]
@@ -336,6 +360,14 @@ def _group_factor_binary(
     if kind.numeric:
         # R's breaks <- as.numeric(llgrp[...]) (disstree.R:544): the level text read back.
         breaks = r_string_to_double(levels[max(co_real)])
+        # The exact values either side of the cut, so the rules can print a threshold that
+        # reproduces the partition (008); no upper bound if only missing values go right (040).
+        numbers = np.asarray(values, dtype=float)
+        seen = ~np.isnan(numbers)
+        info["_rule_bounds"] = (
+            float(numbers[variable & seen].max()),
+            float(numbers[~variable & seen].min(initial=np.inf)),
+        )
         spl = DissTreeSplit(
             varindex=varindex, prob=prob, info=info, index=np.array([1, 2]), breaks=breaks
         )
@@ -373,7 +405,9 @@ def _split_permutation_pval(
                 ww[indiv] = w[indiv[ind]]
             g1 = indiv[ind[grp_mask]]
             g2 = indiv[ind[~grp_mask]]
-            return np.array([-(weighted_inertia(D, g1, ww) + weighted_inertia(D, g2, ww))])
+            return np.array(
+                [-(_c_weighted_inertia_dist(D, g1, ww) + _c_weighted_inertia_dist(D, g2, ww))]
+            )
 
         perms = _tramineR_permutation(indiv.size, R, statistic, rng)
     elif weight_permutation == "none":
@@ -385,7 +419,7 @@ def _split_permutation_pval(
 
         perms = _tramineR_permutation(indiv.size, R, statistic, rng)
     else:  # replicate / rounded-replicate
-        reps = w[indiv].astype(int)
+        reps = _replicate_counts(w[indiv])
         grp_rep = np.repeat(grp_mask, reps)
         indiv_rep = np.repeat(indiv, reps)
 
@@ -419,7 +453,7 @@ def _add_split_schedule(tree: DissTree) -> None:
 
     collect(tree.root, None)
     ids = list(sc_expl.keys())
-    vals = np.array([sc_expl[i] for i in ids], dtype=float)
+    vals = np.array([sc_expl[i] for i in ids])
     # R: as.integer(factor(1 - rank(SCexpl), ordered=TRUE)) — dense rank of
     # descending SCexpl (rank() uses average ranks for ties).
     order = vals.argsort(kind="mergesort")
@@ -532,9 +566,9 @@ def disstree(
         w = np.ones(nobs, dtype=float)
         weight_permutation = "none"
     else:
-        w = _resolve_weights(nobs, weights)
+        w = _resolve_weights(nobs, weights, D)
         if weight_permutation in ("replicate", "rounded-replicate"):
-            round_error = float(np.abs(np.round(w) - w).sum())
+            round_error = _r_sum(np.abs(np.round(w) - w))
             if round_error > 0:
                 if weight_permutation == "replicate":
                     raise ValueError("to permute replicates, weights must be integers")
@@ -557,7 +591,7 @@ def disstree(
             "'replicate', 'rounded-replicate' or 'group'"
         )
 
-    pop = float(w.sum())
+    pop = _mass_sum(w)  # R's long-double sum (TX-INT-20261122-031)
     if min_size < 1:
         min_size = pop * min_size
     if R <= 1:
@@ -582,7 +616,7 @@ def disstree(
         else np.random.default_rng(random_state)
     )
     counter = {"id": 1}
-    col_values = [predictors[c].to_numpy() for c in predictors.columns]
+    col_values = [_predictor_values(predictors[c]) for c in predictors.columns]
     col_kinds = [_predictor_kind(predictors[c]) for c in predictors.columns]
 
     def init_node(ind: np.ndarray, vardis: float, depth: int) -> DissTreeNode:
@@ -593,7 +627,7 @@ def disstree(
             info={
                 "depth": depth,
                 "vardis": float(vardis),
-                "n": float(w[ind].sum()),
+                "n": _mass_sum(w[ind]),
                 "medoid": medoid,
                 "ind": ind,
             },

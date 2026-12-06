@@ -244,3 +244,15 @@ def test_new_distance_methods_md_describes_the_double_precision_scaling():
     text = " ".join(doc.read_text(encoding="utf-8").split())
     assert "extended precision" not in text
     assert "exact powers of two" in text
+
+
+def test_feature_costs_retain_mathematical_relative_feature_weights():
+    import pandas as pd
+
+    from traminex import seqcost, seqdef
+
+    x = seqdef([["A"], ["B"]])
+    frame = pd.DataFrame({"same": [1, 1], "different": [0, 1]})
+    for scale in (1.0, 1e308):
+        result = seqcost(x, "FEATURES", state_features=frame, feature_weights=[scale, scale])
+        np.testing.assert_allclose(result["sm"], [[0, 0.5], [0.5, 0]])

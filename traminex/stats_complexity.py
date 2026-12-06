@@ -8,8 +8,16 @@ import numpy as np
 from numpy.lib.mixins import NDArrayOperatorsMixin
 
 from ._deprecated import _caller_stacklevel
+from ._rformat import r_state_argument
 from ._state_order import StateOrderContract, _resolve_state_order
-from .sequences import STSList, _alphabet_codes, _require_stslist
+from .sequences import (
+    STSList,
+    _alphabet_codes,
+    _case_weighted_mean,
+    _require_stslist,
+    _storage_for_code,
+    _weight_sum_dtype,
+)
 from .sequences import alphabet as sequence_alphabet
 from .stats_basic import seqistatd, seqtransn
 from .stats_p2 import seqpm as seqpm
@@ -143,11 +151,7 @@ def turbulence_proxy(x: STSList, *, normalized: bool = True) -> float:
     ``turbulence_exact`` (wraps ``seqST``).
     """
     per = seqtransn_count(x, normalized=normalized)
-    if x.weights is None:
-        return float(per.mean()) if per.size > 0 else 0.0
-    w = np.asarray(x.weights, dtype=float)
-    s = w.sum()
-    return float((per * w).sum() / s) if s > 0 else 0.0
+    return _case_weighted_mean(per, x.weights)
 
 
 def _dss_and_durations(
@@ -550,11 +554,7 @@ def turbulence_exact(
 ) -> float:
     """Weighted mean of exact turbulence (seqST) across sequences."""
     per = seqST(x, norm=norm, include_missing=include_missing, type=type)
-    if x.weights is None:
-        return float(per.mean()) if per.size > 0 else 0.0
-    w = np.asarray(x.weights, dtype=float)
-    s = w.sum()
-    return float((per * w).sum() / s) if s > 0 else 0.0
+    return _case_weighted_mean(per, x.weights)
 
 
 def seqivardur(x: STSList, *, type: int = 1, include_missing: bool = False) -> SeqIVarDurResult:
@@ -635,27 +635,27 @@ def seqlogp(
     else:
         weights = np.ones(x.nseq, dtype=float)
 
+    dtype = _weight_sum_dtype(weights, x.data.size)
+
+    def positional_frequencies() -> np.ndarray:
+        from .stats_basic import _position_frequencies
+
+        codes = x._codebook_codes(include_external_nr=include_missing, include_external_void=False)
+        return _position_frequencies(x, weights, codes, include_missing, dtype)[0]
+
+    def global_frequencies() -> np.ndarray:
+        counts = seqistatd(x, include_missing=include_missing)
+        totals = (counts * weights.astype(dtype, copy=False)[:, None]).sum(axis=0)[:nstates]
+        denominator = totals.sum()
+        return totals / denominator if denominator > 0 else totals
+
     # Resolve the starting distribution before the probability model, matching
     # R's validation order when both supplied arrays are malformed.
     if isinstance(begin, str):
         if begin == "freq":
-            from .stats_basic import seqstatd
-
-            frequencies = seqstatd(
-                x,
-                weighted=weighted,
-                include_missing=include_missing,
-            )["Frequencies"]
-            first_probabilities = (
-                np.asarray(frequencies[0, :nstates], dtype=float)
-                if frequencies.shape[0]
-                else np.zeros(nstates, dtype=float)
-            )
+            first_probabilities = positional_frequencies()[0, :nstates]
         elif begin == "global.freq":
-            counts = np.asarray(seqistatd(x, include_missing=include_missing), dtype=float)
-            totals = (counts * weights[:, None]).sum(axis=0)[:nstates]
-            denominator = float(totals.sum())
-            first_probabilities = totals / denominator if denominator > 0 else totals
+            first_probabilities = global_frequencies()
         else:
             raise ValueError("begin must be 'freq', 'global.freq', or a numeric array")
     else:
@@ -672,54 +672,40 @@ def seqlogp(
         if prob not in {"trate", "freq"}:
             raise ValueError("prob must be 'trate', 'freq', or a numeric matrix/array")
         if prob == "trate":
-            from .stats_utils import _seqtrate_states, seqtrate
+            from .stats_utils import _seqtrate_accumulate, _seqtrate_states
 
-            fitted = np.asarray(
-                seqtrate(
-                    x,
-                    time_varying=time_varying,
-                    weighted=weighted,
-                    include_missing=include_missing,
-                    as_dataframe=False,
-                ),
-                dtype=float,
-            )
-            # seqtrate's axes are real states followed by nr; probabilities
-            # below are addressed by the object's actual (possibly interleaved)
-            # codes. Reindex only fitted axes; supplied arrays retain their API.
+            if x.seqlen <= 1:
+                raise ValueError("absolute lag must be smaller than the sequence width")
             _, fitted_codes = _seqtrate_states(x, None, include_missing)
-            active = [
-                (axis, code)
-                for axis, code in enumerate(fitted_codes)
-                if code is not None and code < nstates
-            ]
-            transitions = np.zeros((nstates, nstates, ntransitions), dtype=float)
-            for source_axis, source_code in active:
-                for target_axis, target_code in active:
-                    transitions[source_code, target_code, :] = (
-                        fitted[source_axis, target_axis, :ntransitions]
-                        if time_varying
-                        else fitted[source_axis, target_axis]
-                    )
-        elif time_varying:
-            from .stats_basic import seqstatd
+            state_set = set(fitted_codes)
+            codes = [code if code in state_set else None for code in range(nstates)]
 
-            frequencies = np.asarray(
-                seqstatd(
+            def rates(times):
+                return _seqtrate_accumulate(
                     x,
-                    weighted=weighted,
+                    codes,
+                    times,
+                    times + 1,
+                    weights,
                     include_missing=include_missing,
-                )["Frequencies"],
-                dtype=float,
-            )
-            transitions = np.zeros((nstates, nstates, ntransitions), dtype=float)
+                    count=False,
+                    output_dtype=dtype,
+                )
+
+            shape = (nstates, nstates, ntransitions)
+            if time_varying:
+                transitions = np.empty(shape, dtype=dtype)
+                for time in range(ntransitions):
+                    transitions[:, :, time] = rates(np.array([time]))
+            else:
+                transitions = np.broadcast_to(rates(np.arange(x.seqlen - 1))[:, :, None], shape)
+        elif time_varying:
+            frequencies = positional_frequencies()
+            transitions = np.zeros((nstates, nstates, ntransitions), dtype=dtype)
             for time in range(ntransitions):
                 transitions[:, :, time] = frequencies[time + 1, :nstates][None, :]
         else:
-            counts = np.asarray(seqistatd(x, include_missing=include_missing), dtype=float)
-            totals = (counts * weights[:, None]).sum(axis=0)[:nstates]
-            denominator = float(totals.sum())
-            frequencies = totals / denominator if denominator > 0 else totals
+            frequencies = global_frequencies()
             stationary = np.repeat(frequencies[None, :], nstates, axis=0)
             transitions = np.repeat(stationary[:, :, None], ntransitions, axis=2)
     else:
@@ -884,6 +870,7 @@ def _canonicalize_ranked_sequence(
             label_to_code[group[0]] = representative
         members = [label_to_code[state] for state in group if state in label_to_code]
         if representative is not None and members:
+            transformed.data = _storage_for_code(transformed.data, representative)
             transformed.data[np.isin(transformed.data, members)] = representative
 
     return transformed, noncomp_positions, equiv_positions
@@ -1572,6 +1559,7 @@ def seqintegr(
             if len(state) != 1:
                 raise ValueError("When non null, 'state' must be a single state")
             state = state[0]
+        state = r_state_argument(state)  # 1 as "1", as R's %in% (TX-INT-20261122-075)
         if state not in sequence_alphabet(x, with_missing=include_missing):
             raise ValueError(f"state {state} not in the alphabet!")
         if include_missing and state == x.nr and (x.nr_code is not None or state not in x.alphabet):
@@ -1702,14 +1690,15 @@ def seqipos(
         raise ValueError("index should be one of share, integr, or volatility")
     if pos_states is None and neg_states is None:
         raise ValueError("at least one of pos_states and neg_states must be given")
+    # Numbers are compared as R's %in% compares them, as text (TX-INT-20261122-075).
     if isinstance(pos_states, str):
         pos_states = [pos_states]
     elif pos_states is not None:
-        pos_states = list(pos_states)
+        pos_states = [r_state_argument(state) for state in pos_states]
     if isinstance(neg_states, str):
         neg_states = [neg_states]
     elif neg_states is not None:
-        neg_states = list(neg_states)
+        neg_states = [r_state_argument(state) for state in neg_states]
     alph = sequence_alphabet(x, with_missing=include_missing)
     if pos_states is not None:
         invalid = [state for state in pos_states if state not in alph]

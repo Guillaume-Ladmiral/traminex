@@ -9,6 +9,9 @@ practice: renaming, moving or changing one of them breaks the consumer, so a
 change to any of them is decided with the siblings in view (the siblings are
 on standby; no sibling is changed from this repository).
 `tests/test_consumed_surface.py` requires every path below to resolve.
+The row for `sequences._selected_sequence_ids` was added on 2026-11-24: weightedcluster's
+`fuzzy.py` imports this private helper since its commit `6e517d6` of 2026-11-23, to name
+repeated rows as R's `[.data.frame` does, because traminex has no public row selection.
 
 flexscanx's package source imports nothing from traminex (it adapts code and
 names traminex only in comments). A name imported from the root package that
@@ -31,12 +34,235 @@ is in the manifest is not listed: it is the public API.
 | `traminex.format` | `seqdef` | weightedcluster: `weightedcluster/proptree.py` | yes (imported by module path) |
 | `traminex.seqformat` | `seqformat` | weightedcluster: `weightedcluster/seqclustname.py` | yes (imported by module path) |
 | `traminex.seqtree` | `seqtree` | weightedcluster: `weightedcluster/proptree.py` | yes (imported by module path) |
+| `traminex.sequences` | `_selected_sequence_ids` | weightedcluster: `weightedcluster/fuzzy.py` | no |
 | `traminex.visualization` | `state_legend` | weightedcluster: `weightedcluster/fuzzy.py` | yes (imported by module path) |
 | `traminex.visualization.palette` | `ensure_cmap` | weightedcluster: `weightedcluster/fuzzy.py` | no |
 | `traminex.visualization.series` | `select_index_rows` | weightedcluster: `weightedcluster/fuzzy.py` | no |
 | `traminex.visualization.ticks` | `apply_time_axis` | weightedcluster: `weightedcluster/fuzzy.py` | no |
 
+## Weighted representative quality and tree metadata
+
+`py_seqplot.ggseqrfplot` uses the R² and F returned by the root `seqrf` API
+in its caption. Both `dissrf` and `seqrf` weight the total distance to the
+global medoid by the same normalized case weights as the residual. TraMineR
+2.2-14 uses an unweighted total. With every twentieth MVAD case from 1 to
+700, columns 17–40, raw Hamming distance, four groups, and the original row
+order, the Python caption gives R² = 0.40 and F = 6.86. R gives 0.41 and
+7.04. With unit weights both give 0.17 and 2.07. The sibling owns its
+caption policy.
+
+Sequence weights and case IDs returned by `STSList` are read-only. To update
+either vector, assign a complete replacement. Validation runs before the
+stored population changes. Subsets retain their own metadata. On 100,000
+IDs in the November candidate, construction took 0.089 s for integers,
+0.092 s for text and 0.474 s for decimal-valued floats.
+
+Weightedcluster's property-tree mapping copies `DissTreeSplit.info`. Its
+`_rule_bounds` key is internal formatting metadata for exact rule endpoints.
+Public split statistics are independent of this key.
+
 ## Behaviour changes to listed objects
+
+- **2026-11-27 — `STSList` case IDs and weights are read-only and validated on every assignment
+  (`15591634`; entry added on 2026-12-06).** `STSList.ids` returns a read-only list
+  (`traminex/_readonly.py`) and `STSList.weights` a read-only array over the stored bytes
+  (`np.frombuffer`). The data descriptors `_CaseIDs` and `_CaseWeights` in
+  `traminex/sequences.py` validate every assignment, including one made with
+  `object.__setattr__`. An edit in place now raises `TypeError` ("this stored vector is read-only;
+  assign a new vector to change it") for the IDs and `ValueError` ("assignment destination is
+  read-only") for the weights; a replacement is validated before the stored population changes,
+  as described under "Weighted representative quality and tree metadata". Three consumer tests used
+  the routes this closes, each to build an invalid object for a guard of its own: py_seqplot's
+  `tests/test_series_helpers.py` (`source.ids[1] = "1"`) and `tests/test_ggseqfplot.py`
+  (`object.__setattr__(seqdata, "weights", weights)`), and weightedcluster's
+  `tests/test_r_parity_weightedcluster_2_0_phase1.py` (`seq.weights[0] = 9`). Under the owner's
+  rule of 2026-12-06 the siblings adapt their tests; the sibling is not changed from this
+  repository.
+
+- **2026-11-27 — `dissrf` and `seqrf` statistics at extreme distance scales (`20927136`,
+  `3e70f977`; branch `repair/second-verification-20261127`, merged into `master` on 2026-12-06).**
+  With `squared=True`, R², F and the p-value are now returned for distances whose squares leave
+  binary64's range: on two pairs at distance s and cross distance 9s with k = 2, R² = 161/163,
+  F = 161 and p = 0.006153904596041968 at s = 2^-600, 1 and 2^520, where the former code gave NaN
+  at 2^-600 and an `IndexError` at 2^520. An F beyond binary64 is reported as `inf` with its
+  representable upper tail. The powered costs widen to long double only when a binary exponent
+  times the power reaches 1,000, and the MDS axis removes a common binary scale only when it
+  reaches 450. Medoids are now chosen by comparing the centred costs at the precision
+  `disscenter` returns, without first converting them to binary64. Known consumer:
+  py_seqplot's `ggseqrfplot` reads R² and F from `seqrf` for its caption.
+
+- **2026-11-27 — last-bit changes at ordinary scales in `dissrf`/`seqrf`, `seqmeant(serr=True)` and weighted
+  CHI2 (`98bcb3d6`, `187f3702`, `20927136`, `3e70f977`; entry added on 2026-12-06 from the supervision
+  review of that date).** `dissrf` and `seqrf` now sum the total and within-group costs together exactly
+  (`math.fsum`), take R² and F from that explained cost, and take the p-value from the survival function
+  (or, when the tail exceeds 0.5, from one minus the distribution function, as R does). R computes `1 - residual/total` and F from R²,
+  which loses accuracy when R² is small. In four unweighted cases the new R² and F were correctly rounded
+  (7 of 8 values; the eighth 1 ulp away), where R and the former code were up to 204 ulps away. Unweighted
+  R², F and p are therefore no longer bit-identical to TraMineR 2.2-14: relative differences reached
+  3.1e-14 for R² and F and 2.6e-15 for p, and 5.3e-13 for an R² of 0.000165. `seqmeant` with `serr=True`
+  now sums in long double at every scale, as R's `sum()` does on x86-64. Its values moved by up to 4 ulps,
+  and agreed with R in 93 of 120 cells, against 81 before. Weighted CHI2 distances moved by up to 2 ulps.
+  On 892 calls of the kinds the siblings make, with ordinary inputs, no other result changed.
+  Known consumers: py_seqplot's `ggseqrfplot` prints R² and F to two decimals, and `ggseqmtplot` plots
+  `seqmeant(serr=True)`. Neither display changes unless a value sits at a rounding boundary. No sibling's
+  package code requests CHI2. Evidence: the supervision repository's
+  `docs/TRAMINEX_REPAIR_REVIEW_2026-12-06.md`.
+
+- **2026-11-23 — `dissassoc` sums as R does (TX-FIX-20261122-021, reviewer item G7-02; run
+  traminex-fix-20261122T152121Z).** `diss.dissassoc` computes group sizes, the weight total,
+  weighted means and residual sums with R's long-double `sum()` and `mean()`. Values change in
+  the last bits toward R's (group table) and by up to 1.6e-11 relative (Bartlett, through its
+  logarithms); in the 2026-11-24 comparison, all 36 group tables and 34 of 36 statistic records were bit-identical to R. Two replicate-weight Bartlett statistics differed by 37 and 23 ulps (relative differences 8.21e-15 and 5.10e-15). Known consumer:
+  weightedcluster's `proptree.py` and `seqtree.py` read `stat` p-values and the group table; the
+  change is below any reported precision except where a p-value sits exactly at a threshold. The
+  sibling is not changed from this repository.
+
+- **2026-11-23 — `disstree` sums weights in long double (TX-INT-20261122-031; run
+  traminex-fix-20261122T152121Z).** `disstree.disstree` computes the population total and each
+  node's `n` as R does (long-double sums, as its split search already did). Results change only
+  where the double and long-double sums of the weights differ, as in the audit's weights
+  9.5e15, 1, 1, 499999999999998.0625, 1, 1 (root `n` 1e16 became R's 10000000000000002 and the
+  spurious split went). Known consumer: weightedcluster's `proptree.py` calls `disstree`; with
+  ordinary weights the sums agree to the last bit (the 1,199 tree tests, among them R goldens with
+  weights, are unchanged). The sibling is not changed from this repository.
+
+- **2026-11-23 — `weighted_pairwise_sum`: docstring orientation corrected, behaviour unchanged
+  (TX-INT-20261122-038; run traminex-fix-20261122T152121Z).** `diss.weighted_pairwise_sum` sums
+  the upper triangle `w_i * w_j * D[i, j]`, as its formula says; its docstring now states that R's
+  `tmrWeightedInertiaDist` sums the lower triangle, which equals `weighted_pairwise_sum(D.T)`.
+  Results are unchanged for every input (tests/test_weighted_pairwise_sum_orientation.py checks
+  asymmetric and symmetric matrices against R's raw sums). Known consumer: weightedcluster passes
+  symmetric matrices (`_utils.py:154`), for which both orientations agree. The sibling is not
+  changed from this repository.
+
+- **2026-11-23 — `dissassoc` checks its weights at entry (TX-INT-20261122-036, -037; run
+  traminex-fix-20261122T152121Z).** `diss.dissassoc` checks the weights' length before dropping
+  cases with a missing group, and on the replicate paths refuses a negative or non-finite weight
+  with "weights must be finite and non-negative" instead of NumPy's repeat error (both are
+  `ValueError`). Known consumer: weightedcluster's `proptree.py` and `seqtree.py` pass valid
+  weights; the result of its replicate call is identical before and after, and only the message
+  for negative weights changes (direct probe,
+  `probes/consumers/wc_proptree_dissassoc.{py,before.out,after.out}`). The sibling is not changed
+  from this repository.
+
+- **2026-11-23 — `seqformat` selectors, subset labels and SPELL windows (TX-INT-20261122-070,
+  -071, -072, TX-FIX-20261122-013; run traminex-fix-20261122T152121Z).** `seqformat` accepts
+  NumPy integers as `var`, `pvar`, `covar`, `id` and `begin`; an STS subset of an `STSList`
+  keeps each column's time (labels `T12`, `T13` and start 12 for columns 3 and 4 of an object
+  starting at 10, as R names them); from SPELL a fractional `limit` is refused and a
+  `fillblanks` gap is filled up to the window's end; `STS_to_TSE` refuses `time_col` "id" or
+  "state". Known consumer: weightedcluster's `seqclustname.py` converts an `STSList` to SPS
+  without `var`; its output is identical before and after (direct probe,
+  `probes/consumers/wc_seqclustname_seqformat.{py,before.out,after.out}` in the run root). The
+  sibling is not changed from this repository.
+
+- **2026-11-23 — `seqdef` input forms (TX-INT-20261122-062, TX-FIX-20261122-011, -012; run
+  traminex-fix-20261122T152121Z).** `format.seqdef` refuses a fractional `start` (it truncated
+  it), reads a one-dimensional array or list of strings as one column, as R reads a character
+  vector, and reads SPS rows given as a list of lists. Known consumer: weightedcluster's
+  `proptree.py` passes `np.asarray(seqdata)` with `weights` and `cnames` and no `start`; for a
+  data frame (two-dimensional) the object is identical before and after, and a one-dimensional
+  array of strings, refused before, is now one column (direct probe,
+  `probes/consumers/wc_proptree_seqdef.{py,before.out,after.out}`). The sibling is not changed
+  from this repository.
+
+- **2026-11-22 — `pairwise` refuses padded or empty `norm` spellings (TX-INT-20261122-058; run
+  traminex-fix-20261122T152121Z).** For TWED, OMslen, OMspell, OMloc and OMstran,
+  `distances.pairwise` now refuses `" maxdist "` and `""`, as `seqdist` does; case variants and
+  every accepted spelling keep their meaning. Known consumer: weightedcluster's `_seqdist.py`
+  passes `norm=` only as `None`, `"length"` or `"maxlength"` (`_seqdist.py:497-521`), so it is
+  unaffected. The sibling is not changed from this repository.
+
+- **2026-11-22 — `pairwise_between_sets` releases the square on fallback routes
+  (TX-INT-20261122-004; run traminex-fix-20261122T152121Z).** Routes outside the rectangular
+  OM/LCS/explicit-DHD route now return an array that owns its `nA x nB` block instead of a view
+  of the stacked square; values are unchanged (copies). Known consumer: weightedcluster's
+  `_seqdist.py` calls it for DHD, OM and LCS (already rectangular, unchanged) and OMSPELL
+  (`_seqdist.py:582-585`), whose result no longer retains the square. The sibling is not
+  changed from this repository.
+
+- **2026-11-22 — splitting by a separator that matches the empty string (TX-INT-20261122-011,
+  TX-FIX-20261122-003; run traminex-fix-20261122T152121Z).** `seqdef` and `seqformat` split
+  one-column compressed data as R's `strsplit` does; only a separator whose regular
+  expression matches the empty string (such as `"|"`, `"-?"`) changes: no empty state or
+  spurious void any more. Known consumers: weightedcluster's `seqclustname.py` converts an
+  `STSList` to SPS and `proptree.py` passes `np.asarray(seqdata)` to `seqdef`; neither sets
+  `stsep`, and the default `"-"`/`":"` separators split as before. The siblings are not changed
+  from this repository.
+
+- **2026-11-22 — `dissassoc` counts exact permutation ties (TX-INT-20261122-007; run
+  traminex-fix-20261122T152121Z).** `diss.dissassoc` sums each group's members in sorted order,
+  as R does, so group-preserving permutations reproduce the observed statistics and count
+  under `t >= t0`; p-values of the `"diss"`, `"group"`, `"permute"` and unweighted tests can rise
+  slightly (they were biased downward). `"replicate"`, `"rounded-replicate"` and
+  `"random-sampling"` are unchanged. Known consumer: weightedcluster's `proptree.py` calls it
+  with `"replicate"` (line 256) and `"random-sampling"` (line 293), which are unaffected, and at
+  line 1112 with the caller's scheme, where a `"diss"`, `"group"` or `"permute"` choice can see
+  the corrected p-values. The sibling is not changed from this repository.
+
+- **2026-11-22 — asymmetric `prox` with duplicated rows (TX-INT-20261122-014; run
+  traminex-fix-20261122T152121Z).** `distances.pairwise` (and `seqdist`) with `method="NMS"` or
+  `"SVRspell"` and an asymmetric `prox` evaluate distinct sequences in first-occurrence order,
+  as TraMineR does, so duplicated rows get identical distances. Symmetric or absent `prox`
+  is unaffected. Known consumers: weightedcluster's `_seqdist.py` and py_seqplot's sources
+  never pass `prox` (text search of both package sources), so they are unaffected. The
+  siblings are not changed from this repository.
+
+- **2026-11-22 — double states are named as R names them (TX-INT-20261122-016; run
+  traminex-fix-20261122T152121Z).** `seqdef` and `seqformat` render a double-valued state with
+  R's `as.character` (15 significant digits, fixed notation unless scientific is shorter):
+  values at or beyond 1e15 and small values change their text (`3e-04`, not `0.0003`), and
+  distinct 16-digit values no longer merge. Integral doubles below 1e15 and integers keep
+  their text (`1.0` is `"1"` as before). Known consumer: weightedcluster's `proptree.py` calls
+  `seqdef(np.asarray(seqdata))`; for data of state labels or small integral codes nothing
+  changes. The siblings are not changed from this repository.
+
+- **2026-11-22 — narrow storage and added codes (TX-INT-20261122-005; run
+  traminex-fix-20261122T152121Z).** `STSList` keeps the caller's integral dtype; where an
+  analysis adds a code that dtype cannot hold (an external marker folded into the alphabet,
+  `seqgen_missing`'s markers, a phantom missing state in `seqidegrad`), it now widens its own
+  copy instead of raising `OverflowError`. Objects in `int64` storage, which `seqdef` and the
+  builders produce, behave as before. Known consumers: py_seqplot's `_series.py` and
+  weightedcluster's `fuzzy.py` rebuild `STSList` objects from the provider's own `int64` data,
+  so they are unaffected (no narrow dtype appears in their sources). The siblings are not
+  changed from this repository.
+
+- **2026-11-22 — one row-identity rule: R's text joins Python's (TX-INT-20261122-002, -028,
+  -072, reviewer item G2-04; run traminex-fix-20261122T152121Z).** `STSList` (also imported as
+  `format.STSList`), `seqdef`, `seqformat` and every other constructor or `.ids` assignment
+  now also refuse IDs that collide in R's `as.character` text (`[1.0, "1"]`, `[True, "TRUE"]`,
+  `[0.1 + 0.2, 0.3]`, `[100000.0, "1e+05"]`), which the 2026-11-17 rule accepted; live R
+  refuses each of them. NumPy scalar IDs become the equal Python scalars (`numpy.int64(1)`
+  becomes `1`, with the same `str`), so `seqformat(SPELL -> STS)` IDs serialize to JSON. A
+  one-column array or list of compressed sequences without row labels gets R's
+  `"[1]"`, `"[2]"`, ... from `seqdef` and `seqformat`, as R's `seqdecomp` gives, where it got
+  no IDs; a data frame keeps its index. `STS_to_SPELL` is unchanged. Measured with direct
+  probes of the siblings' calls (`probes/consumers/p_A2_ids_consumers.py` in that run):
+  py_seqplot's `_series.py` rebuild (`list(seqdata.ids)`), row subset and `str(id)` spell
+  join give the same objects and 4 joined rows for 4 spells with integer, text, mixed and
+  absent IDs; weightedcluster's `seqclustname.py`/`fuzzy.py` ID subsets are unchanged;
+  `proptree.py`'s `seqdef(np.asarray(seqdata))` is unchanged for a table of state columns
+  and labels a one-column array of compressed sequences `"[1]"`, `"[2]"` (it had no IDs), so
+  the index built at `proptree.py:558` holds those labels instead of a range. An object whose
+  IDs collide in R's text can no longer be built, so a consumer cannot receive one. The
+  siblings are not changed from this repository; adoption is the owner's decision.
+
+- **2026-11-17 — canonical row IDs and dense cross distances.** `STSList`
+  (including `format.STSList` and `seqdef`) now rejects missing, duplicate-value
+  and duplicate-Python-text IDs. Types/order remain intact; repeated internal
+  selections make unique suffixes. `id=[1, "1"]` is refused. py_seqplot still
+  needs its own join-key/cardinality repair; its plotting defect is not closed
+  by this provider change. `pairwise_between_sets` now computes a genuine dense
+  rectangle for the OM/LCS/explicit-DHD routes in `DISTANCES.md`, preserving
+  A-to-B direction even for small accepted asymmetries and repeated rows.
+  Explicit-cost DHD uses bounded NumPy reductions instead of a Python pair
+  callback, also through the native dispatcher. Weightedcluster's HAM adapter
+  uses this route; its separate CLARA full quality matrix remains its own cost.
+  Package version and 226 root exports remain unchanged. New package bytes and
+  a private module require a new weightedcluster content commitment; py_seqplot
+  and flexscanx require coordinated Git-pin updates. Consumer adoption and
+  family acceptance remain pending the owner's decision. No sibling is changed
+  by this repair branch.
 
 - **2026-10-23 — `pairwise`'s TWED warning for an indel vector has R's text (batch 16;
   TX-REP-20261023-008).** With `method="TWED"` and one indel cost per state,

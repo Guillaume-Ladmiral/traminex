@@ -85,13 +85,17 @@ def test_emlt_factory_fractional_weights_preserve_decoded_geometry(states, weigh
     expected = tx.seqemlt(canonical, weighted=weighted)
     np.testing.assert_array_equal(actual.disjunctive, _DISJUNCTIVE)
     np.testing.assert_array_equal(actual.sit_freq, [0, 0, 2, 2, 2, 2, 2, 2])
-    # The pinned R implementation uses crossproducts of weighted indicators.
+    # A rate is sum(w d_i d_j) / sum(w d_i), each case weighted once; R weights both
+    # indicators of its cross product, so its weighted rates were 1.25, 0.125, 1.125
+    # (TX-INT-20261122-006, a recorded correction of R).
+    w = _WEIGHTS if weighted else np.ones(len(_WEIGHTS))
+    source = _DISJUNCTIVE[:, 2] * w
+    expected_rates = (source @ _DISJUNCTIVE[:, [2, 4, 5]]) / source.sum()
     np.testing.assert_allclose(
-        actual.sit_transrate[2, [2, 4, 5]],
-        [1.25, 0.125, 1.125] if weighted else [1.0, 0.5, 0.5],
-        rtol=0,
-        atol=1e-14,
+        actual.sit_transrate[2, [2, 4, 5]], expected_rates, rtol=0, atol=1e-14
     )
+    if not weighted:
+        np.testing.assert_allclose(expected_rates, [1.0, 0.5, 0.5], rtol=0, atol=1e-14)
     np.testing.assert_allclose(
         actual.coordinates @ actual.coordinates.T,
         expected.coordinates @ expected.coordinates.T,

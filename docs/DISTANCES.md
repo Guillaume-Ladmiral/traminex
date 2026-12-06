@@ -82,9 +82,10 @@ case-normalized keys such as `OMLOC` and `SVRSPELL`.
     that bound). The low-level `pairwise` checks an explicit cost array or
     static `(K, K)` matrix as `seqdist` does: finite, non-negative, zero
     diagonal, covering every observed state.
-  - An explicit time-varying cost array is **time-first**, `(T, K, K)`. TraMineR
-    and `seqcost(..., time_varying=True)["sm"]` use `(K, K, T)`; convert with
-    `np.moveaxis(sm, -1, 0)` (the refusal says so when it sees that layout).
+  - Pass the labelled result of `seqcost(..., time_varying=True)["sm"]`
+    directly to DHD. Its axes are `(K, K, T)`, as in TraMineR. A bare NumPy
+    array is **time-first**, `(T, K, K)`. If you have stripped the labels
+    from a time-last tensor, convert it with `np.moveaxis(sm, -1, 0)`.
 - **WHAM** — weighted Hamming with per-position `weights` (traminex extension):
   `d(x, y) = Σ_t w_t·[x_t ≠ y_t] / Σ_t w_t`, the weighted share of positions
   where the two sequences differ (without `weights`, every `w_t` is 1 and `d`
@@ -120,6 +121,10 @@ D_dhd  = tx.seqdist(mat, method="DHD")                  # TraMineR transition-ra
 D_dhdm = tx.seqdist(mat, method="DHD", variant="mean")  # legacy marginal metric
 D_wham = tx.seqdist(mat, method="WHAM", weights=np.array([1.0, 2.0, 1.0]))
 ```
+
+WHAM, DUR and JSD_TRANS accept an equal-width, one-row STS reference with
+the same alphabet. They compare each source row directly with that reference.
+Each distance depends only on the pair and its method options.
 
 ### Distribution-based and traminex-only methods
 
@@ -203,10 +208,42 @@ block = pairwise(corpus, method="CHI2", ref_sets=(a0, b0))
 block = seqdist(x, method="OM", subm="TRATE", refseq=[a, b])   # R-facing route, one-based
 ```
 
-Every other method is **pair-local** — its distances depend only on the pair
-being compared — so `pairwise_between_sets(A, B, ...)` keeps the efficient
-rectangular path and returns the same values as the corresponding block of any
-larger corpus.
+Other accepted configurations are **pair-local**: their distances depend on
+that pair and the supplied costs. A cross-set cell always reads A first. A full
+matrix cross-block is an equivalent reference only when it uses that same
+orientation and fitting contract; a symmetric triangle cannot represent both
+directions of asymmetric costs.
+
+For equal-width dense inputs without actual void cells, `pairwise_between_sets`
+computes and stores only the requested rectangle for LCS, OM with a finite
+scalar indel and scalar or static matrix substitution costs, HAM with explicit
+static costs, and DHD with an explicit static or time-varying cost array. Every other route stacks A and B
+in a square matrix (OM position costs and state-specific indels, ragged and void
+inputs, and the other methods). Measured on 2026-11-22 (A 600 x 8, B 2 x 8, three
+states, Python backend, one Numba thread; run traminex-fix-20261122T152121Z,
+probes `p004_routes.py` and `p004_work.py`), those routes evaluate only the
+cross pairs, except LCP, RLCP and JSD_TRANS, whose dense kernels compute the
+whole square (a cross call costs as much as the full matrix). Since
+TX-INT-20261122-004 every route returns an array that owns its rectangle: the
+square is a transient allocation, no longer retained. Dataset-fitted methods
+(CHI2, EUCLID, OMstran) refuse a standalone two-set call and use the complete
+corpus through `pairwise(ref_sets=)` or `seqdist(refseq=)`. When a fallback
+deduplicates symmetric costs, it maps the requested cross pairs onto the unique
+rows before calling the distance engine. Fallback deduplication checks
+exact direction in substitution, position-dependent substitution and proximity
+arrays before sharing a triangle; the tolerance used for R's cost warning does
+not authorize reversing a numerical comparison.
+
+The direct route uses O(nA*nB) result storage. Independent stable deduplication
+can reduce work and then expands that rectangle in caller order. OM/LCS use
+Numba pair dynamic programs, pybind11/OpenMP one-row workspaces, or the bounded
+portable NumPy batch engine. Numba workspaces use O(workers*L²), native uses
+O(workers*L), and input copies use O((nA+nB)*L). Explicit-cost HAM and DHD gather bounded
+batches of pair-position costs and reduce them in NumPy, including through the
+compiled dispatcher. The square DHD route also uses
+these batches, preserving the former per-pair NumPy reduction order. No
+nA*nB*L tensor is retained. Legacy frequency DHD and R-facing row-engine HAM/DHD
+routes are unchanged. Dataset-fitted calls still require the complete corpus.
 
 `traminex.distances` is a supported submodule API with an explicit `__all__`
 inventory. In particular, `pairwise` and `pairwise_between_sets` are stable
@@ -263,8 +300,9 @@ cell by cell with the same floating-point operations in the same order as the
 per-pair reference, so its results equal that reference bit for bit
 (`tests/test_distance_batched_engine.py`). In the row engine a `refseq` call
 evaluates only the pairs it returns; the dense Numba OM, LCS, LCP and RLCP
-kernels, DHD and CHI2/EUCLID compute the full matrix and return the requested
-part, with the same values. The batched sweep costs about as much for one pair as for a
+kernels, legacy frequency DHD and CHI2/EUCLID can compute a full matrix and
+return the requested part. The supported dense cross-set routes described above
+compute the rectangle directly; this does not change every R-facing `refseq` route. The batched sweep costs about as much for one pair as for a
 few dozen, so when a call evaluates fewer pairs than the method's measured
 crossover (5 for OM and OMslen, 6 for OMspell and OMstran, 7 for OM on equal
 lengths, 8 for LCS and OMloc, 9 for TWED) the engine runs the per-pair

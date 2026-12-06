@@ -11,6 +11,7 @@ import pandas as pd
 
 from ._rlinpack import dqrdc2_pivot
 from .diss import _permutation_pvalues
+from .sequences import _weight_sum_dtype
 
 
 @dataclass
@@ -21,6 +22,26 @@ class DissMultifactor:
     p_value: np.ndarray
     SS: np.ndarray
     mfac: pd.DataFrame
+
+
+def _projection_dtype(matrix: np.ndarray, weights: np.ndarray, *, squared: bool):
+    """Choose the range needed for distances, frequencies, and their products."""
+    dtype = _weight_sum_dtype(np.abs(weights), weights.size)
+    if dtype == np.longdouble or not matrix.size:
+        return dtype
+    # Bound the uncentred distances and their weighted sums before multiplying
+    # in float64. A zero entry is an exact zero, independent of these bounds.
+    magnitude = np.abs(matrix)
+    high = np.longdouble(magnitude.max())
+    low = np.longdouble(np.min(magnitude, where=magnitude > 0, initial=np.inf))
+    if squared:
+        high, low = high * high, low * low
+    positive = np.abs(weights[weights != 0])
+    upper = high * max(1, weights.size) * max(1.0, positive.max(initial=0))
+    lower = low * min(1.0, positive.min(initial=1))
+    if upper > np.finfo(float).max or lower < np.finfo(float).tiny:
+        return np.longdouble
+    return np.float64
 
 
 def _gower_matrix_weighted(
@@ -38,7 +59,10 @@ def _gower_matrix_weighted(
     # Any total, as R's s <- weights/sum(weights) (dissmfacw.R:20): a zero total gives NaN
     # and a negative one finite values, without a warning (TX-AUD-20261011-005). dissmfacw
     # refuses such weights before it gets here.
-    total = float(case_weights.sum())
+    dtype = _projection_dtype(matrix, case_weights, squared=squared)
+    matrix = matrix.astype(dtype, copy=False)
+    case_weights = case_weights.astype(dtype, copy=False)
+    total = case_weights.sum()
     distances = matrix**2 if squared else matrix.copy()
     ones = np.ones(matrix.shape[0], dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -59,11 +83,11 @@ def _weighted_qr(design: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, n
     R decomposes ``W_sqrt * pred`` (dissmfacw.R:67); the rank and the kept columns are dqrdc2's.
     """
     matrix = np.asarray(design, dtype=float)
-    case_weights = np.asarray(weights, dtype=float)
+    case_weights = np.asarray(weights)
     if matrix.ndim != 2 or case_weights.shape != (matrix.shape[0],):
         raise ValueError("design and weights must have conformable rows")
     root_weights = np.sqrt(case_weights)
-    weighted = root_weights[:, None] * matrix
+    weighted = np.asarray(root_weights[:, None] * matrix, dtype=float)
     rank, pivot = dqrdc2_pivot(weighted, _RANK_TOLERANCE)
     q_matrix, _ = np.linalg.qr(weighted[:, pivot[:rank]])
     return q_matrix, root_weights, rank
@@ -160,16 +184,17 @@ def _deterministic_stats(
     freedom are ranks (``full_rank`` for the model, ``p_list`` per term); a term
     with none has no test (NaN).
     """
-    sc_tot = np.float64(sc_tot)
-    total_weight = np.float64(total_weight)
+    dtype = weights.dtype
+    sc_tot = dtype.type(sc_tot)
+    total_weight = dtype.type(total_weight)
     complete_index = n_terms
-    pseudo_f = np.zeros(n_terms + 1, dtype=float)
+    pseudo_f = np.zeros(n_terms + 1, dtype=dtype)
     pseudo_r2 = np.zeros(n_terms + 1, dtype=float)
-    explained_ss = np.zeros(n_terms + 1, dtype=float)
+    explained_ss = np.zeros(n_terms + 1, dtype=dtype)
     column_count = full_rank
 
     complete_hat = _weighted_hat_matrix_qr(perm_X, weights)
-    complete_explained = float(np.sum(complete_hat * G))
+    complete_explained = np.sum(complete_hat * G)
     complete_residual = sc_tot - complete_explained
     pseudo_r2[complete_index] = complete_explained / sc_tot
     # A model whose rank is the intercept's alone has no test.
@@ -192,8 +217,8 @@ def _deterministic_stats(
         term_columns = var_list == term
         mixed_design[:, term_columns] = perm_X[:, term_columns]
         term_hat = _weighted_hat_matrix_qr(mixed_design, weights)
-        model_explained = float(np.sum(term_hat * G))
-        effect_ss = model_explained - float(ss_backward[term - 1])
+        model_explained = np.sum(term_hat * G)
+        effect_ss = model_explained - ss_backward[term - 1]
         residual = sc_tot - model_explained
         if p_list[term - 1] == 0:
             pseudo_f[term - 1] = pseudo_r2[term - 1] = explained_ss[term - 1] = np.nan
@@ -265,7 +290,7 @@ def dissmfacw(
         raise ValueError("weights must be finite")
     if np.any(case_weights < 0):
         raise ValueError("weights must be non-negative")
-    if float(case_weights.sum()) <= 0:
+    if not np.any(case_weights > 0):
         raise ValueError("weights must have a positive sum")
 
     complete_factors = {
@@ -278,19 +303,25 @@ def dissmfacw(
         if gower
         else _gower_matrix_weighted(observed_matrix, bool(squared), case_weights)
     )
-    total_weight = float(case_weights.sum())
-    sc_total = float(np.sum(case_weights * np.diag(gram)))
+    # Centering and the fit depend on relative weights, while the F degrees of
+    # freedom and returned sums of squares use the original frequency mass.
+    dtype = _projection_dtype(observed_matrix, case_weights, squared=bool(squared) and not gower)
+    case_weights = case_weights.astype(dtype, copy=False)
+    total_weight = case_weights.sum()
+    weight_unit = case_weights.max() if dtype == np.longdouble else 1.0
+    case_weights = case_weights / weight_unit
+    sc_total = np.sum(case_weights * np.diag(gram))
     n_terms = len(names)
     # Degrees of freedom are ranks: R counts columns (dissmfacw.R:48-52, 79-90),
     # which a rank-deficient design overstates (TX-AUD-20261010-040).
     full_rank = _design_rank(design, case_weights)
     p_list = np.zeros(n_terms, dtype=float)
-    backward_ss = np.zeros(n_terms, dtype=float)
+    backward_ss = np.zeros(n_terms, dtype=dtype)
     for term in range(1, n_terms + 1):
         reduced = design[:, assignments != term]
         p_list[term - 1] = full_rank - _design_rank(reduced, case_weights)
         reduced_hat = _weighted_hat_matrix_qr(reduced, case_weights)
-        backward_ss[term - 1] = float(np.sum(reduced_hat * gram))
+        backward_ss[term - 1] = np.sum(reduced_hat * gram)
     if full_rank < design.shape[1]:
         untested = [name for name, df in zip(names, p_list) if df == 0]
         warnings.warn(
@@ -341,6 +372,9 @@ def dissmfacw(
         p_values = _permutation_pvalues(np.vstack(statistics), observed_f)
     else:
         p_values = np.full(n_terms + 1, np.nan)
+    with np.errstate(over="ignore"):
+        observed_f = np.asarray(observed_f, dtype=float)
+        observed_ss = np.asarray(observed_ss * weight_unit, dtype=float)
     variables = [*names, "Total"]
     table = pd.DataFrame(
         {

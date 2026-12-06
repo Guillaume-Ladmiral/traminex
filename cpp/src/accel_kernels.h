@@ -247,7 +247,98 @@ inline double optimal_matching(
     return workspace.row[static_cast<std::size_t>(width)];
 }
 
+template <typename WorkspaceFactory, typename Distance>
+inline void fill_rectangular(
+    const std::int32_t* sequences,
+    int left_count,
+    int right_count,
+    int width,
+    double* output,
+    WorkspaceFactory make_workspace,
+    Distance distance
+) {
+    const std::size_t pairs = static_cast<std::size_t>(left_count)
+        * static_cast<std::size_t>(right_count);
+    if (pairs == 0U) return;
+    if (width == 0) {
+        std::fill(output, output + pairs, 0.0);
+        return;
+    }
+    using Workspace = decltype(make_workspace());
+    const int workers = static_cast<int>(std::min(
+        pairs, static_cast<std::size_t>(max_threads())
+    ));
+    // Construct before the parallel region: allocation failures propagate
+    // normally, and no workspace is shared by two OpenMP workers.
+    std::vector<Workspace> workspaces;
+    workspaces.reserve(static_cast<std::size_t>(workers));
+    for (int worker = 0; worker < workers; ++worker) {
+        workspaces.emplace_back(make_workspace());
+    }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(workers) schedule(static)
+#endif
+    for (std::size_t pair = 0; pair < pairs; ++pair) {
+#ifdef _OPENMP
+        const int worker = omp_get_thread_num();
+#else
+        const int worker = 0;
+#endif
+        const std::size_t first = pair / static_cast<std::size_t>(right_count);
+        const std::size_t second = pair % static_cast<std::size_t>(right_count);
+        const auto* left = sequences + first * static_cast<std::size_t>(width);
+        const auto* right = sequences
+            + (static_cast<std::size_t>(left_count) + second) * static_cast<std::size_t>(width);
+        output[pair] = distance(left, right, workspaces[static_cast<std::size_t>(worker)]);
+    }
+}
+
 }  // namespace detail
+
+inline void between_lcs(const std::int32_t* sequences, int left_count, int right_count,
+                        int width, double* output) {
+    detail::fill_rectangular(
+        sequences, left_count, right_count, width, output,
+        [width] { return detail::LcsWorkspace(static_cast<std::size_t>(width)); },
+        [width](const std::int32_t* left, const std::int32_t* right, detail::LcsWorkspace& ws) {
+            return detail::lcs(left, right, width, ws);
+        }
+    );
+}
+
+inline void between_om(const std::int32_t* sequences, int left_count, int right_count,
+                       int width, double indel, double substitution, double* output) {
+    detail::fill_rectangular(
+        sequences, left_count, right_count, width, output,
+        [width] { return detail::OmWorkspace(static_cast<std::size_t>(width)); },
+        [width, indel, substitution](const std::int32_t* left, const std::int32_t* right,
+                                     detail::OmWorkspace& ws) {
+            const auto cost = [substitution](std::int32_t a, std::int32_t b) {
+                return a == b ? 0.0 : substitution;
+            };
+            return detail::optimal_matching(left, right, width, indel, cost, ws);
+        }
+    );
+}
+
+inline void between_om_mat(const std::int32_t* sequences, int left_count, int right_count,
+                           int width, double indel, const double* substitution,
+                           int state_count, double* output) {
+    detail::fill_rectangular(
+        sequences, left_count, right_count, width, output,
+        [width] { return detail::OmWorkspace(static_cast<std::size_t>(width)); },
+        [width, indel, substitution, state_count](const std::int32_t* left,
+                                                 const std::int32_t* right,
+                                                 detail::OmWorkspace& ws) {
+            const auto cost = [substitution, state_count](std::int32_t a, std::int32_t b) {
+                if (a == b) return 0.0;
+                return substitution[static_cast<std::size_t>(a)
+                    * static_cast<std::size_t>(state_count) + static_cast<std::size_t>(b)];
+            };
+            return detail::optimal_matching(left, right, width, indel, cost, ws);
+        }
+    );
+}
 
 inline void pairwise_ham_unit(
     const std::int32_t* sequences,

@@ -269,7 +269,8 @@ def test_seqrep_grp_with_missing_is_forwarded_and_typed(monkeypatch) -> None:
         method="HAM",
     )
     assert captured["arg"] is seqdata
-    assert captured["kwargs"] == {"with_missing": True, "method": "HAM"}
+    # R passes weighted on to seqdist too (seqrep-grp.R:30-35; TX-INT-20261122-024).
+    assert captured["kwargs"] == {"with_missing": True, "weighted": True, "method": "HAM"}
 
     with pytest.raises(TypeError, match="with_missing.*boolean"):
         seqrep_grp(seqdata, ["a", "a", "b", "b"], with_missing=1)

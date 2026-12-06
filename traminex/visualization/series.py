@@ -23,7 +23,7 @@ import pandas as pd
 
 from .._categorical_order import r_factor, r_order_keys
 from .._rformat import r_match_arg
-from ..sequences import STSList
+from ..sequences import STSList, _sampling_probabilities
 from ..stats import seqstatd
 
 __all__ = ["IndexSelection", "resolve_sort_order", "select_index_rows"]
@@ -163,20 +163,26 @@ def select_index_rows(
         positions = np.linspace(1, candidate_count, num=sampling).astype(int) - 1
     else:
         positive_count = int(np.count_nonzero(candidate_weights > 0))
-        if candidate_weights.sum() <= 0:
+        if positive_count == 0:
             raise ValueError("weights must have a positive total for random sampling")
         if positive_count < sampling:
             raise ValueError("random sampling requires at least sampling positive weights")
         generator = np.random.default_rng(random_state)
-        probabilities = candidate_weights / candidate_weights.sum()
-        positions = np.sort(
-            generator.choice(
-                candidate_count,
-                size=sampling,
-                replace=False,
-                p=probabilities,
+        probabilities = _sampling_probabilities(candidate_weights)
+        if np.count_nonzero(probabilities) >= sampling:
+            positions = np.sort(
+                generator.choice(candidate_count, sampling, replace=False, p=probabilities)
             )
-        )
+        else:
+            # A positive mass can round to zero beside a much larger mass. After
+            # each draw, normalize the remaining original weights again.
+            remaining = candidate_weights.copy()
+            draws = []
+            for _ in range(sampling):
+                row = generator.choice(candidate_count, p=_sampling_probabilities(remaining))
+                draws.append(row)
+                remaining[row] = 0
+            positions = np.sort(draws)
 
     source_rows = candidate_rows[positions]
     ids = getattr(x, "ids", None)
@@ -247,6 +253,7 @@ def grouped_transversal_entropy(
 
     labels: list[object] = []
     curves: list[np.ndarray] = []
+    case_ids = x.ids
     for code, label in enumerate(level_labels):
         rows = np.flatnonzero(codes == code)
         labels.append(label)
@@ -264,7 +271,7 @@ def grouped_transversal_entropy(
             void_code=x.void_code,
             weights=None if x.weights is None else np.asarray(x.weights)[rows],
             start=x.start,
-            ids=None if x.ids is None else [x.ids[int(row)] for row in rows],
+            ids=None if case_ids is None else [case_ids[int(row)] for row in rows],
             missing_color=x.missing_color,
         )
         curves.append(transversal_entropy(subset))

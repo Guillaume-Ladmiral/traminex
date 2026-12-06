@@ -39,6 +39,11 @@ def test_version_resolves_from_installed_metadata(monkeypatch):
     helper rather than by reloading the package, so it is robust to other tests
     that mutate ``sys.modules``.)
     """
+    # The metadata path is taken only when the installed distribution owns the imported
+    # files; fix that here, so the test does not depend on how the tree was imported (a
+    # second checkout imported ahead of the installed one reads pyproject.toml;
+    # TX-INT-20261122-047).
+    monkeypatch.setattr(traminex, "_distribution_owns", lambda distribution, path: True)
     monkeypatch.setattr(
         importlib.metadata,
         "version",
@@ -49,8 +54,25 @@ def test_version_resolves_from_installed_metadata(monkeypatch):
     assert traminex._resolve_version() == "9.9.9-test"
 
 
+def test_an_unowned_tree_reads_its_pyproject(monkeypatch):
+    """A tree the installed distribution does not own reads the pyproject.toml beside it."""
+    monkeypatch.setattr(traminex, "_distribution_owns", lambda distribution, path: False)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "9.9.9-test")
+    assert traminex._resolve_version() == _pyproject_version()
+
+
 def test_all_version_readers_agree():
-    """__version__ == installed metadata == pyproject.toml [project].version."""
+    """__version__ == installed metadata == pyproject.toml [project].version.
+
+    The installed metadata speaks for the imported files only when the installed
+    distribution owns them (TX-INT-20261122-047).
+    """
+    import pytest
+
+    if not traminex._distribution_owns(
+        importlib.metadata.distribution("traminex"), Path(traminex.__file__).resolve()
+    ):
+        pytest.skip("the imported tree is not the installed distribution's (second checkout)")
     metadata_version = importlib.metadata.version("traminex")
     assert traminex.__version__ == metadata_version
     assert traminex.__version__ == _pyproject_version()

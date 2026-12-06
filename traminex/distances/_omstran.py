@@ -8,25 +8,36 @@ The transformed sequences are then compared with ordinary OM (per-state indels).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextvars import ContextVar
+
 import numpy as np
 from numpy.typing import NDArray
+
+from ..sequences import _weight_sum_dtype
+
+#: The state label of each code, set by ``seqdist`` for the duration of an OMstran call
+#: on a sequence object (``_seqdist_state_labels`` in ``distances/__init__.py``); the
+#: low-level ``pairwise`` on bare codes leaves it unset.
+_STATE_LABELS: ContextVar[Sequence[str] | None] = ContextVar("omstran_state_labels", default=None)
 
 
 def _transition_rates_rows(
     rows: list[np.ndarray], K: int, weights: np.ndarray | None
 ) -> np.ndarray:
-    counts = np.zeros((K, K), dtype=float)
     if weights is None:
         row_weights = np.ones(len(rows), dtype=float)
     else:
         row_weights = np.asarray(weights, dtype=float)
         if row_weights.ndim != 1 or row_weights.shape[0] != len(rows):
             raise ValueError("weights length must equal number of sequences")
+    dtype = _weight_sum_dtype(row_weights, sum(len(row) for row in rows))
+    counts = np.zeros((K, K), dtype=dtype)
     for row, weight in zip(rows, row_weights):
         if len(row) > 1:
             np.add.at(counts, (row[:-1], row[1:]), float(weight))
     rs = counts.sum(axis=1, keepdims=True)
-    return np.divide(counts, rs, out=np.zeros_like(counts), where=rs > 0)
+    return np.divide(counts, rs, out=np.zeros((K, K), dtype=float), where=rs > 0)
 
 
 def _transition_rates(seqmat: np.ndarray, K: int, weights: np.ndarray | None) -> np.ndarray:
@@ -34,6 +45,68 @@ def _transition_rates(seqmat: np.ndarray, K: int, weights: np.ndarray | None) ->
     return _transition_rates_rows(
         [np.asarray(row, dtype=np.int64) for row in np.asarray(seqmat)], K, weights
     )
+
+
+_R_TRANSITION_SEPARATOR = "@@@@TraMineRSep@@@@"
+
+
+def _transition_alphabet(
+    token_rows: list[list[tuple[int, ...]]], state_labels: Sequence[str] | None
+) -> list[tuple[int, ...]]:
+    """The distinct transition tokens in the order of R's transition alphabet.
+
+    R pastes the state labels of a transition with ``"@@@@TraMineRSep@@@@"`` and lets
+    ``seqdef`` derive the alphabet, so the tokens follow the collation of those texts
+    (``seqdist-OMstran.R:23, 63-67, 87``). The order decides which direction of an
+    asymmetric cost each pair of transitions takes (``seqdist-OMstran.R:126-139``;
+    TX-INT-20261122-013). Without labels (the low-level ``pairwise`` on codes) the
+    tokens keep their code order.
+    """
+    tokens = {token for tokens in token_rows for token in tokens}
+    if state_labels is None:
+        return sorted(tokens)
+    from .._categorical_order import r_seqstatl_order
+
+    text = {
+        token: _R_TRANSITION_SEPARATOR.join(str(state_labels[code]) for code in token)
+        for token in tokens
+    }
+    rank = {value: position for position, value in enumerate(r_seqstatl_order(list(text.values())))}
+    return sorted(tokens, key=lambda token: rank[text[token]])
+
+
+def _transition_substitution_costs(
+    alphabet: list[tuple[int, ...]],
+    indels: np.ndarray,
+    stateindel: np.ndarray,
+    sm_norm: np.ndarray,
+    otto: float,
+    compare: int,
+) -> np.ndarray:
+    """R's OMstran substitution matrix: entry ``(i, j)``, ``i < j`` in the transition
+    alphabet, costs ``sm[state_i, state_j]``, mirrored (``seqdist-OMstran.R:126-139``)."""
+    new_sm = np.zeros((len(alphabet), len(alphabet)), dtype=float)
+    for left in range(len(alphabet)):
+        left_state = alphabet[left][compare]
+        for right in range(left + 1, len(alphabet)):
+            right_state = alphabet[right][compare]
+            cost = otto * sm_norm[left_state, right_state] + (
+                indels[left] + indels[right] - stateindel[left_state] - stateindel[right_state]
+            )
+            new_sm[left, right] = new_sm[right, left] = cost
+    return new_sm
+
+
+def _rates_are_undefined(rows: list[np.ndarray]) -> bool:
+    """Whether transindel="prob" needs rates the data cannot give.
+
+    No row has a transition, and two or more rows differ: R stops there ("undefined
+    columns selected"). With one distinct sequence every distance is 0 and R returns
+    the zero matrix (TX-INT-20261122-064), so the empty rates are never used.
+    """
+    if any(len(row) > 1 for row in rows):
+        return False
+    return len({row.tobytes() for row in rows}) > 1
 
 
 def omstran_transform_rows(
@@ -95,7 +168,7 @@ def omstran_transform_rows(
         sm = np.asarray(subm, dtype=float)
         if sm.shape != (K, K):
             raise ValueError("OMstran subm shape must match the active state count")
-    if transindel == "prob" and not any(len(row) > 1 for row in rows):
+    if transindel == "prob" and _rates_are_undefined(rows):
         # Transition rates need a transition: seqtrate refuses such data, and traminex
         # refuses TRATE costs on them (TX-AUD-20261019-080; R stops here too).
         raise ValueError(
@@ -131,7 +204,7 @@ def omstran_transform_rows(
                 tokens.append((int(row[position]), int(row[position + 1])))
         token_rows.append(tokens)
 
-    alphabet = sorted({token for tokens in token_rows for token in tokens})
+    alphabet = _transition_alphabet(token_rows, _STATE_LABELS.get())
     code = {token: index for index, token in enumerate(alphabet)}
     transformed = [
         np.asarray([code[token] for token in tokens], dtype=np.int64) for tokens in token_rows
@@ -173,15 +246,7 @@ def omstran_transform_rows(
         current = token[compare]
         indels[index] = stateindel[current] + transweight * raw_transindel(token)
 
-    new_sm = np.zeros((len(alphabet), len(alphabet)), dtype=float)
-    for left in range(len(alphabet)):
-        left_state = alphabet[left][compare]
-        for right in range(left + 1, len(alphabet)):
-            right_state = alphabet[right][compare]
-            cost = otto * sm_norm[left_state, right_state] + (
-                indels[left] + indels[right] - stateindel[left_state] - stateindel[right_state]
-            )
-            new_sm[left, right] = new_sm[right, left] = cost
+    new_sm = _transition_substitution_costs(alphabet, indels, stateindel, sm_norm, otto, compare)
     return transformed, indels, new_sm
 
 

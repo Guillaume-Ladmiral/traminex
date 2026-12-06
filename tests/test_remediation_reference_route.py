@@ -291,3 +291,25 @@ def test_full_independent_r_reference_recipe_executes(tmp_path, r_references):
     assert run.returncode == 0, run.stdout + run.stderr
     assert case.find("skipped") is None, run.stdout + run.stderr
     assert "partial reference coverage" not in run.stdout + run.stderr
+
+
+def test_published_recipe_with_unsorted_states_and_subset(tmp_path):
+    # The first two rows omit C, while their first state is B. This distinguishes
+    # full-corpus alphabet order from both subset order and order of appearance.
+    refs = tmp_path / "tests" / "references"
+    refs.mkdir(parents=True)
+    (refs / "input_wide.csv").write_text("t1,t2,t3\nB,A,B\nA,B,A\nC,C,A\n")
+    recipe = (ROOT / "tests/references/README.md").read_text()
+    assert recipe == (ROOT / "docs/REFERENCES.md").read_text()
+    block = recipe.split("```r\n", 1)[1].split("\n```", 1)[0]
+    subprocess.run(["Rscript", "--vanilla", "-"], input=block, text=True, cwd=tmp_path, check=True)
+    filenames = [
+        "input_wide.csv",
+        FREQUENCIES,
+        DISTANCES,
+        "expected_trate_subm.csv",
+        "expected_dhd.csv",
+    ]
+    run, case = run_optional_check(tmp_path / "consumer", refs, filenames)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert case.find("skipped") is None

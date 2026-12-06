@@ -93,7 +93,8 @@ def test_static_inventory_classifies_every_script_and_fixture():
     # + ledger_items generator (batch 18).
     # + disstree_weighted_gate and consumed_items generators (2026-11-02).
     # + study_findings generator (2026-11-07).
-    assert len(inventory.scripts) == 210
+    # + integrated_audit_fixes generator (2026-11-22).
+    assert len(inventory.scripts) == 211
     # 612 + 5 cycle-6 F-001 seqmaintokens default-k fixtures
     # + 4 cycle-6 F-003 case-weight edge-case fixtures
     # + 5 cycle-6 section-9 seqalign DP-matrix fixtures
@@ -204,10 +205,12 @@ def test_static_inventory_classifies_every_script_and_fixture():
     # + 1 diss-trees-reps fixture (make_goldens_diss_trees_reps.R); +1 writer.
     # + disstree_weighted_gate.txt and consumed_items.csv (2026-11-02).
     # + study_findings.csv (2026-11-07).
-    assert len(inventory.fixtures) == 820
+    # + integrated_audit_fixes.csv (2026-11-22).
+    assert len(inventory.fixtures) == 821
     assert (
-        len(inventory.writers) == 206
-    )  # + their two generators, + make_goldens_study_findings.R, + make_goldens_gap_part4.R
+        len(inventory.writers) == 207
+    )  # + their two generators, + make_goldens_study_findings.R, + make_goldens_gap_part4.R,
+    # + make_goldens_integrated_audit_fixes.R (2026-11-22)
     assert [path.name for path in inventory.helpers] == ["make_goldens_corestats.R"]
     assert [path.name for path in inventory.diagnostics] == [
         "make_goldens_distances.R",
@@ -715,3 +718,12 @@ def test_the_ci_workflow_stops_on_an_r_other_than_the_oracle():
         encoding="utf-8"
     )
     assert f'getRversion() == "{provenance.ORACLE_R_VERSION}"' in workflow
+
+
+def test_exact_fixture_profile_sets_startup_workers_and_refuses_different_survival(monkeypatch):
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    env = provenance._child_environment(None)
+    assert env["OPENBLAS_NUM_THREADS"] == "4"
+    provenance._check_fixture_versions({"survival": "3.8.12"})
+    with pytest.raises(provenance.ProvenanceError, match=r"survival.*3\.8\.12.*3\.8\.13"):
+        provenance._check_fixture_versions({"survival": "3.8.13"})

@@ -17,28 +17,25 @@ cmake --version
 ninja --version
 ```
 
-Install the editable package and build requirements in that environment:
+Create a private environment layered on the family base; keep the shared
+`datasci` and consumer environments unchanged:
 
 ```bash
-$PY -m pip install -e '.[plot,perf,extras,tree,dev]'
-```
-
-That command changes the shared `datasci` environment, which as maintained has
-neither traminex nor `tokenize_rt` (which `black[jupyter]`, and so
-`make docs-check`, needs). To leave `datasci` unchanged, use a private virtual
-environment layered on it, as the maintained gates of this checkout do:
-
-```bash
-B=$HOME/.local/share/traminex-repair
+export PYTHONNOUSERSITE=1
+B=$HOME/.local/share/traminex-dev
 ~/miniforge3/envs/datasci/bin/python -m venv --system-site-packages "$B/venv"
 "$B/venv/bin/python" -m pip install --no-deps --no-build-isolation -e .
 "$B/venv/bin/python" -m pip install tokenize_rt==6.2.0
 PY=$B/venv/bin/python
 ```
 
-`--system-site-packages` reuses `datasci`'s NumPy, pandas, SciPy and tools, and
-`--no-deps --no-build-isolation` installs only the editable traminex; pass
-`PYTHON=$PY` to the Make gates.
+Choose a new private path for isolated worktrees. `--system-site-packages`
+reuses the base's numerical libraries and tools; `--no-deps --no-build-isolation`
+installs only this checkout. Install any necessary missing requirements with
+that environment's `python -m pip`, without upgrading the shared base. Pass
+`PYTHON=$PY` to Make. `tokenize_rt` is needed by `black[jupyter]` in `docs-check`.
+The existing maintained environment is `$HOME/.local/share/traminex-repair`;
+its helper text below describes that installation, not an instruction to retarget it.
 
 ### The private environment's helper scripts
 
@@ -108,7 +105,7 @@ install; a minimal container may not have them.
 
 | Requirement | Ubuntu 24.04 package | Used by | Behaviour when absent |
 |---|---|---|---|
-| ICU | `libicu74` | R-compatible label collation wherever two or more labels are ordered: the default alphabet, R's `seqdef` order, that every sequence constructor derives when no `alphabet=` is given and two or more states are not numbers (`seqdef`, `seqformat`, `seqdef_from_long`, `TSE_to_STS`, `HSPELL_to_STS` and `events_to_state_sequences`; owner decision of 2026-10-19); state labels in `seqstatl`, `seqdiff`, `seqtab`, `seqtabstocc` and `rowmode`; group levels in `seqimplic` and `seqsurv` (so also `seqsplot` and `seqsurvplot`); tied events and person ids in `FCE_to_TSE`, `TSE_to_STS` (event mode) and `toPersonPeriod`; the combined alphabet of `seqMD`/`seqdistmc`; two or more text group levels in `dissassoc`, `dissvar_grp`, `disscenter`, `disstree`/`seqtree` (text predictors), `seqrep_grp` and `dissmergegroups`; a text `sortv` in `sequence_index_plot` (also `seqplot(type="i")`), `seqplotMD`, `dissrf` and `seqrf`; text group levels in the grouped plots `seqHtplot`, `seqedplot`, `seqplot_tentrop` and `seqplot` (and its per-type plots) with `group`; event labels in `seqecreate` (so the tie order of `seqefsub`); the rule text of `seqerules` with `sortv="rule"`; text group levels in `seqecmpgroup`, `group_p`, `seqsammeha`, `dissCompare`, `seqCompare`, `seqLRT` and `seqBIC` | `RuntimeError: R-compatible character collation requires ICU (…)` at call time |
+| ICU | `libicu74` | R-compatible label collation wherever two or more labels are ordered: the default alphabet, R's `seqdef` order, that every sequence constructor derives when no `alphabet=` is given and two or more states are not numbers (`seqdef`, `seqformat`, `seqdef_from_long`, `TSE_to_STS`, `HSPELL_to_STS` and `events_to_state_sequences`; owner decision of 2026-10-19); state labels in `seqstatl`, `seqdiff`, `seqtab`, `seqtabstocc` and `rowmode`; group levels in `seqimplic` and `seqsurv` (so also `seqsplot` and `seqsurvplot`); tied events and person ids in `FCE_to_TSE`, `TSE_to_STS` (event mode) and `toPersonPeriod`; the combined alphabet of `seqMD`/`seqdistmc`; the transition order of `seqdist` with `method="OMstran"` on a sequence object; two or more text group levels in `dissassoc`, `dissvar_grp`, `disscenter`, `disstree`/`seqtree` (text predictors), `seqrep_grp` and `dissmergegroups`; a text `sortv` in `sequence_index_plot` (also `seqplot(type="i")`), `seqplotMD`, `dissrf` and `seqrf`; text group levels in the grouped plots `seqHtplot`, `seqedplot`, `seqplot_tentrop` and `seqplot` (and its per-type plots) with `group`; event labels in `seqecreate` (so the tie order of `seqefsub`) and in the event helpers `frequent_events`, `frequent_event_pairs`, `frequent_event_pairs_timegap`, `frequent_ngrams`, `events_transition_matrix` and `events_transition_degrees`; the rule text of `seqerules` with `sortv="rule"`; text group levels in `seqecmpgroup`, `group_p`, `seqsammeha`, `dissCompare`, `seqCompare`, `seqLRT` and `seqBIC` | `RuntimeError: R-compatible character collation requires ICU (…)` at call time |
 | GraphViz `dot` | `graphviz` | `disstreedisplay`, `seqtreedisplay` | `RuntimeError: GraphViz 'dot' was not found` at render time |
 
 ```bash
@@ -124,7 +121,10 @@ selected without changing `PATH`.
 The label order is ICU's root collation of the ICU that is loaded:
 `ctypes.util.find_library("icui18n")` can find a conda environment's own ICU
 (the `datasci` interpreter finds that environment's ICU 78) or the system's (ICU
-74 on Ubuntu 24.04). R orders with the ICU it was built against (R 4.6.2 on
+74 on Ubuntu 24.04). The private environment of the recipe above, which the maintained
+gates use, loads the system's ICU 74 (`libicui18n.so.74`, checked 2026-11-23 for the
+maintained `traminex-repair` environment), the version R 4.6.2 uses here
+(TX-INT-20261122-046). R orders with the ICU it was built against (R 4.6.2 on
 Ubuntu 24.04: ICU 74.2). ICU versions change over time, in R and in Python
 environments alike, and a few characters order differently between major
 versions -- `₨ ₧` under ICU 74 and in R 4.6.2 on Ubuntu 24.04, `₧ ₨` under ICU
@@ -321,9 +321,9 @@ checkout.
 
 ```bash
 make install-profiles \
-  SDIST=/absolute/path/to/traminex-0.2.3.tar.gz \
-  PURE_WHEEL=/absolute/path/to/traminex-0.2.3-py3-none-any.whl \
-  COMPILED_WHEEL=/absolute/path/to/traminex-0.2.3-cp312-cp312-linux_x86_64.whl \
+  SDIST=/absolute/path/to/traminex-0.3.0.tar.gz \
+  PURE_WHEEL=/absolute/path/to/traminex-0.3.0-py3-none-any.whl \
+  COMPILED_WHEEL=/absolute/path/to/traminex-0.3.0-cp312-cp312-linux_x86_64.whl \
   PYTHON311=/absolute/path/to/python3.11 \
   UV=/absolute/path/to/uv \
   DOT=/absolute/path/to/dot \
@@ -406,6 +406,11 @@ See `SOURCES/README.md` and `scripts/r_goldens/README.md` for provenance and
 golden regeneration.
 
 ## Release checks
+
+The Makefile's default `PYTHON` is the shared `datasci` interpreter, which has neither
+traminex nor `tokenize_rt` installed, so the gates fail with it; always pass the private
+environment, for example `make release-check PYTHON=$PY` with `PY` from the recipe above
+(TX-INT-20261122-045).
 
 ```bash
 make release-check

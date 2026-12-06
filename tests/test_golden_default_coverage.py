@@ -410,7 +410,8 @@ def test_the_sweep_denominator_is_what_the_report_claims():
     # + make_goldens_ledger_items.R (batch 18).
     # + make_goldens_disstree_weighted_gate.R and make_goldens_consumed_items.R (2026-11-02).
     # + make_goldens_study_findings.R (2026-11-07).
-    assert SWEEP["generators"] == 210
+    # + make_goldens_integrated_audit_fixes.R (2026-11-22); it takes no new default.
+    assert SWEEP["generators"] == 211
     assert SWEEP["functions"] == 127
     # make_goldens_check_costs.R exercises check.costs = FALSE of seqcost and seqMD:
     # total 699 -> 701, both 375 -> 377.
@@ -436,7 +437,10 @@ def test_the_sweep_denominator_is_what_the_report_claims():
     # gower_matrix's squared default: never 43 -> 42.
     # 2026-11-07: make_goldens_study_findings.R's dissrep row is the first to take dissrep's criterion
     # default: never 42 -> 41.
-    assert len(SWEEP["never"]) == 41
+    # 2026-11-23: make_goldens_integrated_audit_fixes.R's seqstatf row (TX-INT-20261122-055) is the
+    # first to take seqstatf's weighted and with.missing defaults: never 41 -> 39. Its disstreeleaf
+    # row (TX-INT-20261122-008) is the first to take disstreeleaf's label default: never 39 -> 38.
+    assert len(SWEEP["never"]) == 38
     # make_goldens_audit20260922_s3b.R is the first generator to pass seqipos' with.missing
     # (TX-AUD-20261019-012): only_default 265 -> 264, both 380 -> 381.
     # make_goldens_sts_spell_ids.R is the first generator to pass STS_to_SPELL's with.missing
@@ -464,7 +468,10 @@ def test_the_sweep_denominator_is_what_the_report_claims():
     # 2026-11-02: those five of disstree and seqtree, which other calls leave at their defaults: 402 -> 407.
     # 2026-11-07: make_goldens_study_findings.R's dissrep row takes criterion's default, which the other
     # dissrep calls pass: (dissrep, criterion) leaves never for both, 407 -> 408.
-    assert SWEEP["both"] == 408
+    # 2026-11-23: make_goldens_integrated_audit_fixes.R's seqstatf row takes weighted's and with.missing's
+    # defaults, which other seqstatf calls pass: both leave never for both, 408 -> 410. Its
+    # disstreeleaf row takes label's default, which other calls pass: 410 -> 411.
+    assert SWEEP["both"] == 411
     assert SWEEP["total"] == len(SWEEP["never"]) + SWEEP["only_default"] + SWEEP["both"]
 
 
@@ -481,7 +488,6 @@ NEVER_EXERCISED = {
     ("disstree", "R"),
     ("disstree", "min_size"),
     ("disstree2dot", "image_fun"),
-    ("disstreeleaf", "label"),
     ("gower_matrix", "weights"),
     ("seqBIC", "group"),
     ("seqBIC", "method"),
@@ -509,8 +515,6 @@ NEVER_EXERCISED = {
     ("seqrep_grp", "group"),
     ("seqsep", "sep"),
     ("seqsep", "sl"),
-    ("seqstatf", "include_missing"),
-    ("seqstatf", "weighted"),
     ("seqtree", "R"),
 }
 

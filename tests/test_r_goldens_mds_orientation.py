@@ -114,8 +114,13 @@ def _assert_seqrf_equals_r(case: str) -> None:
     result = tx.seqrf(seqs, diss, k=k, grp_meth=grp_meth)["rf"]
     assert [int(m) + 1 for m in result["medoids"]] == [int(m) for m in _r(case, "medoids")]
     np.testing.assert_allclose(result["heights"], _r(case, "heights"), rtol=1e-12)
-    assert result["R2"] == pytest.approx(_r(case, "R2")[0], rel=1e-9)
-    assert result["Fstat"] == pytest.approx(_r(case, "Fstat")[0], rel=1e-9)
+    expected = [_r(case, "R2")[0], _r(case, "Fstat")[0]]
+    if seqs.weights is not None:  # TX-INT-20261122-023: traminex weights R2's total
+        from dissrf_weighted_total import corrected_statistics
+
+        expected = list(corrected_statistics([expected[0]], diss, seqs.weights, k=k)[:2])
+    assert result["R2"] == pytest.approx(expected[0], rel=1e-9)
+    assert result["Fstat"] == pytest.approx(expected[1], rel=1e-9)
 
 
 def _negate_eigenvectors(monkeypatch) -> None:

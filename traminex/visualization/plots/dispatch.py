@@ -51,6 +51,8 @@ _DISPATCH: dict[str, Callable[..., Any]] = {
 # Types whose plot carries no state legend in R's seqplot (seqplot.R:210).
 _NO_STATE_LEGEND = {"Ht", "pc"}
 
+_R_SEQPLOT_ARGUMENTS = frozenset({"xtlab", "xtstep", "tick_last", "ltext", "use_layout", "idxs"})
+
 _UNSUPPORTED_SOURCE_ALIASES = {
     "title",
     "cex_plot",
@@ -108,8 +110,20 @@ def _legends(fig) -> list:
     return list(fig.legends) + [ax.get_legend() for ax in fig.axes if ax.get_legend()]
 
 
+_NO_MISSING_LEGEND = frozenset({"d", "Ht", "dH", "mt", "ms"})
+
+
 def _state_legend(
-    seqdata, fig, axes, with_legend, palette, *, grouped: bool, before: list, own_figure: bool
+    seqdata,
+    fig,
+    axes,
+    with_legend,
+    palette,
+    *,
+    grouped: bool,
+    before: list,
+    own_figure: bool,
+    with_missing: bool = True,
 ) -> None:
     """R's seqplot legend: one state legend for the plot, or none (seqplot.R:426-456).
 
@@ -125,7 +139,7 @@ def _state_legend(
         drawn = []
     if with_legend and not drawn:
         target = fig if own_figure and (grouped or len(axes) > 1) else axes[0]
-        _draw_state_legend(seqdata, target, palette)
+        _draw_state_legend(seqdata, target, palette, with_missing=with_missing)
 
 
 def _whole_set_rep_options(seqdata, kwargs):
@@ -271,7 +285,10 @@ def seqplot(seqdata, *, type="i", group=None, main="auto", **kwargs):
     parallel-coordinate plot of the state sequences' DSS (``seqpcplot``). Extra
     keyword arguments pass through to the renderer (e.g. ``diss=`` for
     ``type="r"``/``"rf"``). As in R, ``weighted`` is honoured by
-    every type: ``weighted=False`` plots the unweighted series.
+    every type: ``weighted=False`` plots the unweighted series. ``include_missing``
+    goes to the types that take it and, as R's ``with.missing``, decides whether the
+    state legend lists "missing": for ``d``, ``Ht``, ``dH``, ``mt`` and ``ms`` only when
+    it is true; the other types list it whenever a cell is missing.
 
     With ``group``, one panel per level of ``factor(group)`` (missing values in no
     panel), each the plot of that level's sequences, titled as R's seqplot does:
@@ -316,6 +333,18 @@ def seqplot(seqdata, *, type="i", group=None, main="auto", **kwargs):
             f"unknown seqplot type {type!r}; expected one of {sorted(_DISPATCH)} "
             "(event sequences: call seqpcplot directly)"
         ) from None
+    # R seqplot display arguments this renderer does not take are named here, not by
+    # the renderer's raw TypeError (reviewer item G10-08).
+    r_only = sorted(
+        name
+        for name in _R_SEQPLOT_ARGUMENTS.intersection(kwargs)
+        if name not in inspect.signature(renderer).parameters
+    )
+    if r_only:
+        raise TypeError(
+            f"seqplot(type={type!r}) does not take R's argument(s) {r_only}; set column "
+            "labels on the sequence object (xtlab) and pass the renderer's own options"
+        )
     if "weighted" in kwargs and "weighted" not in inspect.signature(renderer).parameters:
         # R's seqplot hands `weighted` to seqstatd (d, Ht, dH) and seqtab (f),
         # whose renderers here read the attached weights: weighted=False plots
@@ -362,5 +391,8 @@ def seqplot(seqdata, *, type="i", group=None, main="auto", **kwargs):
             grouped=grouped,
             before=before,
             own_figure=supplied is None,
+            # R lists "missing" only with with.missing, which d, Ht, dH, mt and ms
+            # default to FALSE (seqplot.R:131, 390-393, 441; TX-INT-20261122-076 b).
+            with_missing=bool(kwargs.get("include_missing", type not in _NO_MISSING_LEGEND)),
         )
     return result

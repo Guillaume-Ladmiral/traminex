@@ -13,8 +13,21 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Option
 import numpy as np
 import pandas as pd
 
-from .seqformat import _cell_is_na, _collision_free_marker, _r_state_text, _table_to_matrix
-from .sequences import STSList, _require_stslist
+from .seqformat import (
+    _cell_is_na,
+    _collision_free_marker,
+    _r_state_text,
+    _r_strsplit_pattern,
+    _table_to_matrix,
+)
+from .sequences import (
+    STSList,
+    _case_weighted_mean,
+    _integral_argument,
+    _require_stslist,
+    _sampling_probabilities,
+    _weight_sum_dtype,
+)
 from .stats_basic import seqistatd
 
 
@@ -47,7 +60,7 @@ def _implicativestat_weighted(
     """
     xs = np.array([str(v) for v in x], dtype=object)
     ys = np.array([str(v) for v in y], dtype=object)
-    w = np.asarray(weights, dtype=float)
+    w = np.asarray(weights, dtype=np.longdouble)
     xgrp = sorted(set(xs.tolist()))
     ygrp = sorted(set(ys.tolist()))
     n = w.sum()
@@ -57,17 +70,21 @@ def _implicativestat_weighted(
             condi = xs == xl
             for j, yl in enumerate(ygrp):
                 condj = ys == yl
-                nnbj = w[condi & ~condj].sum()
-                if continuity:
-                    nnbj += 0.5
-                nexpnbj = w[condi].sum() * w[~condj].sum() / n
+                both = w[condi & condj].sum()
+                x_only = w[condi & ~condj].sum()
+                y_only = w[~condi & condj].sum()
+                neither = w[~condi & ~condj].sum()
+                nexpnbj = (both + x_only) * (x_only + neither) / n
+                # Algebraically Nnbj - Nexpnbj. The determinant preserves small
+                # cells and the continuity correction beside very large margins.
+                deviation = (x_only * y_only - both * neither) / n + (0.5 if continuity else 0.0)
                 if resid == "adjusted":
-                    indice = (nnbj - nexpnbj) / np.sqrt(
-                        nexpnbj * (w[condj].sum() / n) * (1 - w[condi].sum() / n)
+                    indice = deviation / np.sqrt(
+                        nexpnbj * ((both + y_only) / n) * ((y_only + neither) / n)
                     )
                 else:  # standard
-                    indice = (nnbj - nexpnbj) / np.sqrt(nexpnbj)
-                result[i, j] = indice
+                    indice = deviation / np.sqrt(nexpnbj)
+                result[i, j] = float(indice)
     return result, xgrp, ygrp
 
 
@@ -331,7 +348,8 @@ def seqient(
         if total > 0:
             p = counts / total
             p = p[p > 0]
-            ient[i] = -np.sum(p * np.log(p) / log_base)
+            # + 0.0 turns the -0.0 of a single state into 0.0 (TX-INT-20261122-051).
+            ient[i] = -np.sum(p * np.log(p) / log_base) + 0.0
         else:
             ient[i] = 0.0
 
@@ -497,6 +515,8 @@ def seqgen(
     >>> data2 = seqgen(10, 5, ['A', 'B', 'C'], p=[0.7, 0.2, 0.1], seed=42)
     >>> sts2 = seqdef(data2, alphabet=['A', 'B', 'C'])
     """
+    # R's counts are doubles: 3 and 3.0 alike; 2.5 is refused (TX-INT-20261122-050).
+    n, length = _integral_argument(n, "n"), _integral_argument(length, "length")
     rng = np.random.default_rng(seed)
     # The draws keep the alphabet's own type, as R's sample() does; one value is
     # drawn as itself, where R reads one number x >= 1 as 1:x (TX-AUD-20261011-001).
@@ -1049,7 +1069,7 @@ class _SeqDecompResult(np.ndarray):
 def _seqdecomp_named_var(data, var):
     if not isinstance(data, _SeqConcResult) or var is None:
         return var
-    values = [var] if isinstance(var, str) else list(var)
+    values = [var] if np.isscalar(var) else list(var)
     if not values or not all(isinstance(value, str) for value in values):
         return var
     if any(value != data.vname for value in values):
@@ -1077,18 +1097,7 @@ def _seqdecomp_split(value: object, pattern: re.Pattern[str] | None) -> list[obj
     if pattern is None:
         return list(value)
 
-    parts: list[object] = []
-    start = 0
-    matched = False
-    for match in pattern.finditer(value):
-        matched = True
-        parts.append(value[start : match.start()])
-        start = match.end()
-    if not matched:
-        return [value]
-    if start < len(value):
-        parts.append(value[start:])
-    return parts
+    return list(_r_strsplit_pattern(value, pattern))
 
 
 def _seqdecomp_missing_values(miss: str | Sequence[str]) -> set[str]:
@@ -1561,10 +1570,11 @@ def seqgranularity(x: STSList, *, tspan: int = 3, method: str = "last") -> STSLi
     """
     import math
 
+    tspan = _integral_argument(tspan, "tspan")  # 2.0 as 2 (TX-INT-20261122-050)
     if tspan == 1:
         return x.copy()
     if tspan < 1:
-        raise ValueError("tspan must be greater than 1")
+        raise ValueError("tspan must be at least 1")
     methods = ("first", "first.valid", "last", "last.valid", "mostfreq")
     if method not in methods:
         raise ValueError(f"method must be one of: {' '.join(methods)}")
@@ -1679,12 +1689,18 @@ def seqgranularity(x: STSList, *, tspan: int = 3, method: str = "last") -> STSLi
     )
 
 
+def _pc_frequencies(x: np.ndarray) -> np.ndarray:
+    """Keep rare trajectory shares until the filter decides which lines to draw."""
+    values = np.asarray(x)
+    return values.astype(np.longdouble if values.dtype == np.longdouble else float, copy=False)
+
+
 def _pc_minfreq(x: np.ndarray, level: float) -> np.ndarray:
-    return (np.asarray(x, dtype=float) >= level).astype(float)
+    return (_pc_frequencies(x) >= level).astype(float)
 
 
 def _pc_cumfreq(x: np.ndarray, level: float) -> np.ndarray:
-    x = np.asarray(x, dtype=float)
+    x = _pc_frequencies(x)
     order = np.argsort(-x, kind="stable")  # decreasing (R order(x, decreasing=TRUE))
     cs = np.cumsum(x[order])
     reached = np.nonzero(cs >= level)[0]
@@ -1695,7 +1711,7 @@ def _pc_cumfreq(x: np.ndarray, level: float) -> np.ndarray:
 
 
 def _pc_linear(x: np.ndarray) -> np.ndarray:
-    x = np.asarray(x, dtype=float)
+    x = _pc_frequencies(x)
     return (x - x.min()) / (x.max() - x.min())
 
 
@@ -1933,28 +1949,35 @@ def _weighted_km(
     if not status.any():
         return rows
     has_rwt = bool(np.any(w != np.floor(w))) if robust is None else bool(robust)
-    s = 1.0
-    var = 0.0  # Greenwood cumulative
-    infl = np.zeros(dur.shape[0], dtype=float)  # IJ per-observation cumulative term
+    w = w.astype(_weight_sum_dtype(w, w.size), copy=False)
+    s = w.dtype.type(1.0)
+    greenwood_se = w.dtype.type(0.0)
+    infl = np.zeros(dur.shape[0], dtype=w.dtype)  # IJ per-observation cumulative term
     with np.errstate(divide="ignore", invalid="ignore"):
         for t in np.unique(dur[status]):
             at_risk_mask = dur >= t
-            n = w[at_risk_mask].sum()
-            d = w[(dur == t) & status].sum()
+            events = (dur == t) & status
+            survivors = at_risk_mask & ~events
+            d = w[events].sum()
+            remaining = w[survivors].sum()
+            n = d + remaining
             if d == 0:
                 # Only zero-weight spells end here: summary.survfit keeps rows
                 # with n.event > 0 only, and the estimate is unchanged (audit S3-14).
                 continue
-            s *= 1.0 - d / n
+            # Sum survivors directly: n-d can round to zero with positive
+            # follow-up mass. The two influence terms simplify by event status.
+            s *= remaining / n
             if has_rwt:
-                if n > d:
-                    dN = np.where((dur == t) & status, w, 0.0)
-                    Y = np.where(at_risk_mask, w, 0.0)
-                    infl += (dN - Y * (d / n)) / (n - d)
-                se = float(s * np.sqrt(np.sum(infl * infl)))
+                if remaining > 0:
+                    infl[events] += w[events] / n
+                    infl[survivors] -= (w[survivors] / remaining) * (d / n)
+                se = s * np.hypot.reduce(infl)
             else:
-                var += d / (n * (n - d))
-                se = float(s * np.sqrt(var))
+                # Accumulate on the standard-error scale. Its square can
+                # underflow even when the reported error is representable.
+                greenwood_se = np.hypot(greenwood_se, np.sqrt(d / n) / np.sqrt(remaining))
+                se = s * greenwood_se
             if s == 0:
                 # survival 3.8.9 stores Greenwood uncertainty on the log scale
                 # (Inf at a terminal event), but robust fractional-weight fits
@@ -1967,8 +1990,8 @@ def _weighted_km(
                 z95 = 1.959963984540054
                 log_se = se / s
                 lower = float(np.exp(np.log(s) - z95 * log_se))
-                upper = float(min(np.exp(np.log(s) + z95 * log_se), 1.0))
-            core = (float(t), float(n), float(d), float(s), se)
+                upper = float(np.exp(min(np.log(s) + z95 * log_se, 0.0)))
+            core = (float(t), float(n), float(d), float(s), float(se))
             rows.append(core + (lower, upper) if confidence else core)
     return rows
 
@@ -2142,7 +2165,7 @@ def seqsurv(
     the declared missing state participates in spell and state routes without
     emitting upstream's misleading "isn't implemented yet" message.
     """
-    from .format import STS_to_SPELL
+    from .format import _sts_to_spell_core
 
     if not isinstance(x, STSList):
         raise TypeError("seqdata isn't a sequence object, use seqdef to create one")
@@ -2175,8 +2198,12 @@ def seqsurv(
             raise ValueError(" [!] state contains only unobserved states")
 
     # R's seqsurv builds its spells with seqformat(to="SPELL") (seqsurv.R:15), which
-    # re-runs seqdef(right="DEL") first.
-    spell = STS_to_SPELL(x, with_missing=with_missing, right="DEL")
+    # re-runs seqdef(right="DEL") first. It resets the row names to positions before
+    # (seqsurv.R:14), so the estimates do not depend on the IDs: the spells carry
+    # one-based row positions, never the object's IDs (TX-INT-20261122-001).
+    spell = _sts_to_spell_core(
+        x, with_missing=with_missing, right="DEL", pdata=None, pvar=None, ids=None
+    )
     ids = spell["id"].to_numpy(dtype=int)
     begin = spell["begin"].to_numpy(dtype=int)
     end = spell["end"].to_numpy(dtype=int)
@@ -2310,6 +2337,24 @@ def _per_state(role: STSList, alphabet: list[str], field: str) -> list[str] | No
     return [by_state.get(state, state if fallback is None else fallback) for state in alphabet]
 
 
+def _stacked_role_weights(roles: Sequence[STSList], total: int) -> np.ndarray:
+    """The stacked roles' case weights, refusing what R's ``rbind.stslist`` refuses.
+
+    ``rbind.stslist`` stops on ``nr``/``void`` texts that differ and on roles with and
+    without weights (``stslist-methods.R:120-142``), with these messages. traminex had
+    used unit weights whenever one role had none, silently dropping the others'
+    (TX-INT-20261122-012).
+    """
+    if any(role.nr != roles[0].nr or role.void != roles[0].void for role in roles[1:]):
+        raise ValueError("nr and/or void mismatch between stslist objects!")
+    weighted = [role.weights is not None for role in roles]
+    if all(weighted):
+        return np.concatenate([np.asarray(role.weights, dtype=float) for role in roles])
+    if any(weighted):
+        raise ValueError("!! Cannot rbind stslist objects with and without weights!")
+    return np.ones(total, dtype=float)
+
+
 def seqpolyads(
     seqlist: Sequence[STSList],
     *,
@@ -2396,10 +2441,7 @@ def seqpolyads(
     # alphabet(seqdata, with.missing) (seqpolyads.R:52-57), so their codebooks may
     # differ (a nr code in one role only): recode every role onto one codebook.
     data, stacked_alphabet, stacked_nr, stacked_void = _stack_role_codes(roles)
-    if all(role.weights is not None for role in roles):
-        all_weights = np.concatenate([np.asarray(role.weights, dtype=float) for role in roles])
-    else:
-        all_weights = np.ones(n * P, dtype=float)
+    all_weights = _stacked_role_weights(roles, n * P)
     seqall = STSList(
         data=data,
         alphabet=stacked_alphabet,
@@ -2421,7 +2463,7 @@ def seqpolyads(
     # Generate the complete Monte-Carlo plan before either distance call.  The
     # worker/execution control never owns an RNG and therefore cannot change it.
     rng = np.random.default_rng(int(s))
-    probability = weights / weights.sum()
+    probability = _sampling_probabilities(weights)
     sampled_local = rng.choice(n, size=(T, P), replace=True, p=probability)
     sampled_global = sampled_local + cj[np.newaxis, :]
     if a == 2:
@@ -2449,7 +2491,7 @@ def seqpolyads(
         idxs = cj + j
         sub = alldist[np.ix_(idxs, idxs)]
         observed[j] = float((sub[iu] * pair_weight_array).sum() / d)
-    mean_obs = float((observed * weights).sum() / weights.sum())
+    mean_obs = _case_weighted_mean(observed, weights)
 
     random_dist = np.empty(T, dtype=float)
     if a == 1:
@@ -2506,7 +2548,7 @@ def seqpolyads(
 
     l_weights = np.ones(T, dtype=float)
     if weighted:
-        member_weights = all_weights[sampled_global]
+        member_weights = all_weights[sampled_global].astype(np.longdouble)
         if rand_weight_type == 2:
             role_denominators = member_weights.sum(axis=0)
             member_weights = np.divide(

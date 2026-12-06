@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -161,3 +162,10 @@ def test_seqstatl_preserves_r_output_type_and_character_order(
     assert actual == expected
     assert all(type(value) is type(want) for value, want in zip(actual, expected))
     np.testing.assert_array_equal(data, before)
+
+
+def test_single_date_column_uses_r_string_decomposition():
+    # TraMineR 2.2-14 sees the character rendering of the date column,
+    # identifies the dash separator, and returns the numeric components.
+    data = pd.DataFrame({"state": [date(2020, 1, 2), None, date(2020, 1, 1)]})
+    assert seqstatl(data) == [1.0, 2.0, 2020.0]

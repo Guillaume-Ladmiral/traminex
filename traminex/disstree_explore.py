@@ -69,8 +69,10 @@ def _cmdscale_fit(
     idx = np.argsort(vals)[::-1]
     vals = vals[idx]
     vecs = vecs[:, idx]
-    # Keep positive components
-    pos = vals > 0
+    # Keep positive components; round-off eigenvalues (about 1e-15 on Euclidean
+    # data) count as zero, or the tree may split on noise axes (TX-INT-20261122-010).
+    tolerance = n * np.finfo(float).eps * max(float(vals[0]) if vals.size else 0.0, 0.0)
+    pos = vals > tolerance
     eigvals = vals[pos][:n_components]
     eigvecs = vecs[:, pos][:, :n_components]
     if eigvals.size == 0:
@@ -180,7 +182,7 @@ def disstree_predict(result: DissTreeResult, D_new: np.ndarray) -> np.ndarray:
         raise TypeError("result must be a DissTreeResult")
     n_train = result.coords.shape[0]
     D_new = np.asarray(D_new, dtype=float)
-    if D_new.shape[1] != n_train:
+    if D_new.ndim != 2 or D_new.shape[1] != n_train:
         raise ValueError("D_new must be (n_new, n_train) distances to training set")
     n_components = result.coords.shape[1]
     n_new = D_new.shape[0]

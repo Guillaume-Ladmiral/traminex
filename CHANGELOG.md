@@ -6,6 +6,435 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+A minor release, by the maintainer's decision of 2026-12-07. The public API (226 names) is that of 0.2.3, but
+the repairs below change behaviour: some inputs that 0.2.3 accepted are now refused, as R refuses them (for
+example sequence IDs that collide as text, such as `[1, "1"]`), the case IDs and weights of a
+sequence object can no longer be edited in place, and some results change (for example `seqsurv`
+with reordered row IDs). Code written against 0.2.3 should be checked against these entries.
+
+### Added
+
+- `seqdist` accepts a one-sequence external `refseq` with the WHAM, DUR and JSD_TRANS methods
+  (sequences of equal length, without void), which 0.2.3 refused as unknown methods on that route;
+  the distances agree with the reference's column of the full distance matrix and are computed
+  without building it.
+- A time-varying cost from `seqcost(..., time_varying=True)` can be passed to
+  `seqdist(method="DHD")` directly: a labelled cost is read in its declared (state, state, time)
+  order, where 0.2.3 refused it, and a bare array keeps the (time, state, state) order.
+
+### Changed
+
+- `STSList.ids` and `STSList.weights` are read-only (TX-AUD-20261127-001, -002). An edit in place
+  raises `TypeError` ("this stored vector is read-only; assign a new vector to change it") for the
+  IDs and `ValueError` ("assignment destination is read-only") for the weights; 0.2.3 accepted both
+  without validating the result. Assign a complete new vector instead: every assignment, including
+  one made with `object.__setattr__`, is validated before the stored population changes, a refused
+  assignment leaves the object and its derived results unchanged, and copies and pickles keep the
+  protection.
+- The `id`, `label` and `time` vectors of event sequence objects are returned as detached read-only
+  copies, so calling base `list` methods on them or re-enabling a NumPy array's write flag no longer
+  changes the stored events, as it did in 0.2.3.
+- Some results change in the last bits at ordinary scales, because some repairs change a formula at
+  every scale, for accuracy or for extreme weights. Measured on ordinary weighted and unweighted
+  data: `dissrf` and `seqrf` R², F and p-value (the explained cost is now an exactly rounded sum and
+  p comes from the F survival function; relative differences up to 5.3e-13, for an R² of 0.000165;
+  unweighted values are therefore no longer bit-identical to TraMineR 2.2-14, and R² and F were
+  correctly rounded in 7 of 8 values checked against exact sums); `seqmeant(serr=True)` (long-double
+  sums, as R's `sum()` on x86-64; up to 4 units in the last place); weighted CHI2 distances (up to 2
+  units in the last place); `seqsurv` survival, standard errors and bounds (up to a relative
+  3.6e-15); `seqdomassoc` statistics (up to 3.3e-14); and `seqimplic` indices (up to 1.7e-12 with
+  fractional weights, 8.8e-15 without weights). In the same comparisons `seqlogp`, `group_p`,
+  `seqecmpgroup` and `dissmergegroups` were unchanged.
+
+### Fixed
+
+- Canonical sequence IDs reject missing values and collisions in either Python
+  values or Python text, including `[1, "1"]`. Direct `STSList` and `seqdef`
+  share validation, retain typed IDs and alignment, and repeated internal row
+  selections produce unique suffixes. The deliberate differences from R's
+  character row names are documented in `docs/API_CONSISTENCY.md`.
+- Dense cross-set OM (finite scalar indel, scalar/static costs), LCS and
+  explicit-cost DHD compute and retain the requested rectangle, including
+  duplicate/repeated rows and asymmetric A-to-B costs. Other routes retain
+  explicit fallbacks; see `docs/DISTANCES.md` for storage/workspace limits.
+- Explicit static/time-varying DHD costs use bounded NumPy pair batches,
+  preserving the former per-pair reduction bytes. This accelerates the unit
+  HAM adapter too, including through the native dispatcher. Small accepted
+  asymmetries no longer reverse direction during dense cross-set deduplication.
+- `seqsurv`, `seqsplot` and `seqsurvplot` no longer depend on the objects' row
+  IDs (TX-INT-20261122-001). They read the IDs that `STS_to_SPELL` returns as row
+  positions, so reversed IDs applied another person's weight (a first survival
+  estimate of 0.75 instead of 0.25), text IDs raised `ValueError` and IDs beyond the
+  row count raised `IndexError`. The spells now carry row positions, as R's
+  `seqsurv` resets the row names before building them.
+- Row IDs follow one rule in every constructor, conversion and `ids` assignment
+  (TX-INT-20261122-002, -028, -072): they must also be unique as R's `as.character`
+  text, so `[1.0, "1"]`, `[True, "TRUE"]`, `[0.1 + 0.2, 0.3]` and `[100000.0, "1e+05"]`,
+  which live R refuses and the 2026-11-17 rule accepted, are refused. NumPy scalar IDs
+  become Python scalars, so `seqformat` SPELL-to-STS IDs serialize to JSON. A one-column
+  array of compressed sequences without row labels is labelled `"[1]"`, `"[2]"`, ... by
+  `seqdef` and `seqformat`, as R's `seqdecomp` labels it. Repeated row selections choose
+  suffixes that collide with no ID in either text key. See `docs/API_CONSISTENCY.md`.
+- A sequence object stored in a narrow integer type (`int8`, `uint8`, `int16`, ...) no
+  longer raises `OverflowError` where traminex adds a code the type cannot hold
+  (TX-INT-20261122-005): folding an external marker into the alphabet (every analysis
+  canonicalizes its input first), `seqgen_missing`'s new markers, and the missing state an
+  equivalence class of `seqidegrad`/`seqprecarity` names. traminex widens its own copy;
+  the caller's object keeps its storage.
+- Double-valued states are named as R's `as.character` names them
+  (TX-INT-20261122-016): `seqdef` and every conversion that renders states used C's
+  `"%.15g"`, which turned two distinct 16-digit values into one state
+  `1.23456789012346e+15`, wrote `3e-4` as `0.0003` (R `3e-04`) and `5844883900700000` as
+  `5.8448839007e+15`. The new generator `scripts/r_goldens/make_goldens_integrated_audit_fixes.R`
+  records R's values.
+- A grouping variable that mixes booleans and numbers is refused whatever their order
+  (TX-INT-20261122-017): `[1, True]`, `[0, False]` and `[1.0, True]` looked like numbers
+  because Python merges `True` with `1`, and the `True` cases were coded as missing and
+  dropped from group comparisons, trees, `seqdiff`, cluster summaries and grouped plots;
+  `[True, 2]` was already refused ("group levels mix numbers and booleans").
+- `seqdist(method="OMstran")` applies an asymmetric substitution matrix in R's direction
+  (TX-INT-20261122-013): it ordered the transitions by integer code, while R orders them
+  by the collation of the pasted state labels, so some pairs took the other direction of
+  the costs (first row 0, 2.5, 1.3043, 2.1739, 1.7826 where R gives 0, 2.3696, 1.3043,
+  2.1739, 1.6739). Symmetric costs are unaffected.
+- NMS and SVRspell with an asymmetric `prox` give identical rows identical distances
+  (TX-INT-20261122-014): they evaluated every `i < j` pair, so a duplicated row met a third
+  row in the other direction (NMS 11.858330 where R gives 13.231402, its value for the first
+  copy). They now follow R's first-occurrence order over distinct sequences, as asymmetric
+  substitution costs already did, in `seqdist` and in the low-level `pairwise`.
+- A length-1 `kweights` vector (`[0.5]`, `np.array([0.5])`) is recycled over the sequence
+  length as R recycles it (TX-INT-20261122-015); it became one weight followed by zeros, so
+  two distinct sequences could be at distance 0. A scalar was already recycled.
+- `dissassoc`'s permutation tests count exact ties as R does (TX-INT-20261122-007): a
+  permutation that keeps every group must reproduce the observed statistics, but traminex
+  summed each group's members in permuted order, so such ties fell one unit in the last
+  place below them and the `"diss"`, `"group"`, `"permute"` and unweighted p-values were
+  biased downward (up to about 1.6 percentage points at `R=4000` with small groups). The
+  members are now summed in sorted order, as R's `sort.int` orders them.
+- `seqdecomp`, and the decompression in `seqdef` and `seqformat`, split as R's `strsplit`
+  does when the separator matches the empty string (TX-INT-20261122-011,
+  TX-FIX-20261122-003): `seqdecomp(["A|B", "C"], sep="|")` gave a spurious empty first
+  state, and `seqdef(..., stsep="|")` an empty state and void cells; R splits such strings
+  into their characters.
+- `seqpolyads` refuses roles with and without weights, and roles whose missing or void
+  texts differ, with R's messages (TX-INT-20261122-012); it used unit weights whenever one
+  role had none, silently returning the unweighted result.
+- `seqecreate` reads dates as R does and refuses date-times (TX-INT-20261122-019): pandas
+  timestamps became int64 nanoseconds (`1.577837e+18-(a)-1.728e+14-(b)`). Dates
+  (`datetime.date`, day-precision `datetime64`) now give days since 1970-01-01, as R's
+  `as.double` of a `Date` (`18262-(a)-2-(b)`); a date-time is refused with a hint to
+  convert it, since R would take seconds for a `POSIXct` and days for a `Date`.
+- `seqrep_grp(..., weighted=False)` computes unweighted distances when it computes them
+  itself (TX-INT-20261122-024), as R passes `weighted` on to `seqdist`; OM with `TRATE` costs
+  and CHI2 had used the weighted rates and marginals (group SD 4.0496 where R gives 3.9350).
+- `seqCompare`, `seqLRT` and `seqBIC` combine the two objects as R's `rbind.stslist` does
+  (TX-INT-20261122-025, -026): the missing marker no longer counts as a state, so an object
+  with missing cells is no longer refused against one with an extra state, and for equal
+  state sets the larger group's order is kept, so an explicit cost matrix applies to the
+  states it names (it had followed the second object's order).
+- `seqformat` from SPELL to STS with `tmin` clips every spell that overlaps the window
+  (TX-INT-20261122-027): a spell starting one period before the window was clipped but one
+  starting earlier was dropped, so two nearly identical spells gave opposite results. R stops
+  on the first and drops the second; traminex corrects both (a recorded divergence).
+- A substitution matrix that is asymmetric by less than R's warning tolerance no longer
+  gives identical rows different distances (TX-INT-20261122-003): the tolerance decided whether
+  pairs were evaluated in R's first-occurrence order, so within one set a duplicated row met
+  another in the other direction (2.0000001 where R gives 2, for OM, HAM and DHD). Any exact
+  asymmetry now selects that order; the tolerance only decides R's warning.
+- `pairwise_between_sets` no longer keeps the stacked square alive on the routes that are not
+  rectangular (TX-INT-20261122-004): they returned a view of the square's cross block, so a
+  300 x 2 result retained 729,632 bytes instead of 4,800; the block is now copied, and the
+  deduplicated route indexes the cross block directly. `docs/DISTANCES.md` now states each
+  route: a true rectangle for OM (scalar indel, scalar or static costs), LCS and
+  explicit-cost DHD; a transient square with cross-pair work for the others, except LCP,
+  RLCP and JSD_TRANS, which compute the whole square.
+- `seqcost(method="FEATURES")` accepts a two-level factor declared `asymm` or `symm`, as R's
+  `cluster::daisy` does (TX-INT-20261122-018); it was refused as a binary feature with values
+  outside {0, 1}, because the factor's levels were coded 1 and 2.
+- `distances.costs.gower_distance` ranks a feature declared `ordratio` (ties at the mean rank)
+  before scaling, as `cluster::daisy` does (TX-INT-20261122-060); it treated it as numeric, so
+  10, 20, 40 gave 0.333 and 0.667 where daisy gives 0.5 and 0.5. The type is now documented.
+- `seqcost`'s `miss_cost` vector is recycled over the missing state's costs as R recycles it
+  (TX-FIX-20261122-004, reviewer item G4B-02), and a length that does not divide them is
+  refused with R's message; only a scalar or one value per real state was accepted.
+- `seqcost(method="FEATURES")` refuses features that leave a pair of states without any
+  comparable feature (TX-FIX-20261122-005, reviewer item G4B-03), as R stops; it returned NaN
+  costs and a NaN indel silently, which `seqdist` refused only later.
+- `seqdist(method="HAM")` refuses an explicit substitution matrix whose size is not the
+  alphabet's, as OM does and as R stops for both (TX-INT-20261122-057); it returned distances
+  for a 4 x 4 matrix on three states.
+- The low-level `distances.pairwise` refuses a padded or empty `norm` for TWED, OMslen,
+  OMspell, OMloc and OMstran, as `seqdist` refuses it (TX-INT-20261122-058); `" maxdist "` was
+  accepted and `""` returned raw distances. Case variants stay accepted, and no accepted
+  spelling changes meaning (the low-level `"length"` of OM and LCS keeps its own meaning).
+- DUR with `metric="cos"` no longer returns tiny negative distances (TX-INT-20261122-059):
+  sequences with the same duration shares (a sequence and itself, or a reordering of it) got
+  -2.2e-16; they are now at exactly 0, and the distance is never below 0.
+- The public `omloc` helper refuses, by name, the `pairwise` keys it sets itself (`method`,
+  `indel`, `indel_by_pos`, `subm`, `subm_by_pos`), which failed inside `pairwise` with "got
+  multiple values for keyword argument", and accepts a `subm_base` matrix with rows for states
+  the data do not use (TX-INT-20261122-063).
+- `seqdist(method="OMstran", transindel="prob")` returns R's zero matrix when the data hold a
+  single distinct sequence without transitions (TX-INT-20261122-064); it was refused. Two or
+  more distinct sequences without a transition stay refused, as R stops.
+- Recorded, with tests, two corrections of R that `seqdist` already made
+  (TX-INT-20261122-056): `refseq` given as a row index after a repeated row measures that row
+  (R measures another sequence for CHI2, EUCLID and OMstran), and the subsequence methods give 0
+  where rounding makes a squared distance slightly negative (R gives NaN).
+- DUR and JSD_TRANS size their work by the observed states (TX-FIX-20261122-007, reviewer
+  item G4A-05): sparse low-level codes such as {0, 7, 3000} made every pair allocate arrays of
+  the largest code's size (JSD_TRANS a K x K array; about 1.5 GB in the reviewer's run). The
+  codes are compacted first; distances are unchanged.
+- Recorded, with a test, a correction of R in `seqprecstart` (TX-FIX-20261122-009, reviewer item
+  G1-OQ1): with an NA placeholder in `state_order`, R skips promoting an equivalent
+  non-comparable state and returns NA for its class unless the missing state is included;
+  traminex promotes it in both settings.
+- `DURConfig` accepts its metric case-insensitively, as `seqdist` does, and the distance
+  configuration classes (`OMConfig`, `TRATEConfig`, `DHDConfig`, `LCSLCPConfig`, `DURConfig`)
+  validate again in `as_dict()`, so a field changed after construction is refused with the
+  constructor's message (TX-FIX-20261122-010, reviewer item G2-10).
+- A state written as a long hexadecimal number reads as its exact value (TX-INT-20261122-039):
+  "0x1" followed by 256 zeros and "p-1024" (which is 1) read as infinity, because the mantissa
+  was converted to a float before scaling, so `seqdef` ordered "2" before it. R's own reader
+  returns 0 for that text; the difference is recorded on the seqdef ledger row.
+- The distinct values behind factor-order levels (`stable_sorted_unique`, used for event labels
+  and IDs) are collected in linear time (TX-INT-20261122-061): 16,000 distinct values took
+  about 1.8 s, growing with the square of the count. The values and their order are unchanged.
+- `seqdef` refuses a fractional `start` instead of truncating it (2.5 became 2) and accepts an
+  integral float such as 2.0 (TX-INT-20261122-062); R keeps 2.5 for its labels, recorded on the
+  seqdef ledger row. A plain vector of strings is read as one column, as R reads it
+  (TX-FIX-20261122-012, reviewer item G1-08), and SPS rows given as a list of lists read like
+  the same rows as a two-dimensional array (TX-FIX-20261122-011, reviewer item G1-07); both were
+  refused.
+- Recorded, with tests, two marker corrections of R in `seqdef` (TX-INT-20261122-065): a genuine
+  missing cell becomes the missing marker when `missing` names another code (R leaves it outside
+  its factor levels), and a state shared by `left` and `gaps` is listed once (R lists it twice).
+- Recorded, with a test, that an alphabet entry spelled like the nr or void marker names that
+  marker for a hand-built `STSList` as it does in `seqdef` (TX-INT-20261122-055): R identifies the
+  two as well, counting the missing cell under that entry.
+- `seqformat` from SPELL refuses a fractional `limit` instead of truncating it and accepts an
+  integral float such as 10.0, and `fillblanks` fills a gap up to the window's end
+  (TX-FIX-20261122-013, reviewer item G2-13). R leaves a gap that ends on the window's last period
+  empty at `limit = 10` but fills it at `limit = 11`, so the same periods changed with the window's
+  width; traminex copied that. Both differences from R are recorded on the seqformat ledger row.
+- `seqformat` accepts NumPy integers (`np.arange(1, 3)`, `np.int64(2)`) as `var`, `pvar`, `covar`,
+  `id` and `begin`, as it accepts Python ints (TX-INT-20261122-070); an STS subset of an `STSList`
+  keeps each column's time, labelled as R names it (columns 3 and 4 of an object starting at 10
+  are `T12` and `T13`, start 12; they were `T3`, `T4` with start 10; TX-INT-20261122-071); and
+  `STS_to_TSE` refuses `time_col="id"` or `"state"`, which gave two columns of one name, as
+  `toPersonPeriod` does (TX-INT-20261122-072).
+- Recorded, with a test, a correction of R in `seqdef` (TX-FIX-20261122-014, reviewer item
+  G2-06): in a data frame mixing a numeric and a character column, R pads the numbers to a common
+  width (the states " 1", " 5", "10"); traminex keeps each value's own text.
+- `seqformat`'s warnings point at the caller's line (TX-FIX-20261122-015, reviewer item G2-08):
+  fixed stack levels named a line inside `traminex/seqformat.py` when the warning came from a
+  deeper helper, so a filter on the caller's module did not match.
+- `seqgranularity(tspan=)`, `seqgen(n, length)` and `seqindic_dyn(wstep=)` accept integral floats
+  such as 2.0, which raised "'float' object cannot be interpreted as an integer", and refuse a
+  fractional value (R truncates `n`, `length` and `wstep`) (TX-INT-20261122-050, -075).
+  `seqgranularity`'s refusal of a `tspan` below 1 now says "at least 1".
+- The entropy of a constant distribution is 0.0, not -0.0, in `seqient`, `entropy`, the
+  `Entropy` column of `seqstatd` and seqtree's summary features (TX-INT-20261122-051).
+- `group_p` computes its percentage labels as R does (TX-INT-20261122-074): R's long-double sums,
+  the proportion before the product, and R's `round()`. 23 of 80 is now "28.7%", as in R, not
+  "28.8%"; the reviewer counted 534 of 7,512 labels that differed.
+- `seqtab` sums pattern weights as R does, in long double and data order (TX-INT-20261122-073): a
+  pattern weighted 0.1 + 0.2 + 0.3 and one weighted 0.6 tie, in R's order and at 50% each; double
+  sums ranked the first ahead with 49.999999999999986% for the second.
+- State arguments given as numbers work as in R (TX-INT-20261122-075): on an alphabet of digit
+  texts, `seqipos(pos_states=[1, 2])` and `seqintegr(state=1)` raised errors and
+  `seqtrate(sel_states=[1.0])` looked for "1.0"; all three now compare R's text of the number
+  ("1"). `seqindic` drops "Develop" silently, as R does, instead of refusing it.
+- Recorded, with tests, corrections of R that traminex already made: `seqpolyads(a=2)` pairs the
+  roles of each random draw when the sample size differs from `T` (R pairs a role with itself;
+  TX-INT-20261122-032); `seqfposend` returns one value per sequence when every sequence is a
+  single spell (TX-INT-20261122-034); `seqtab` counts sequences of length 1, where R stops
+  (TX-INT-20261122-040); and `seqprecarity`, `seqinsecurity`, `seqidegrad` on single-spell data and
+  `seqlogp` with missing values requested on data without them return values where R stops
+  (TX-FIX-20261122-016, reviewer item G6-06).
+- `seqfind` compares sequences state by state, not as "-"-joined text (TX-INT-20261122-035): with a
+  state named "a-b", the one-state sequence (a-b) no longer matches (a, b). R compares the joined
+  text; the correction is recorded on the seqfind ledger row.
+- `frequent_subsequences` checks its arguments before mining (TX-FIX-20261122-017, reviewer item
+  G2-11): `max_len` and `min_support` are whole numbers (2.0 accepted, `True` and 2.5 refused),
+  `max_len` is at least 1 (0 and negatives returned nothing), `min_support` is not negative, and an
+  unknown `support_type` is refused before the mining pass. Its docstring states that sequence
+  weights are not used.
+- `seqistatd` and `seqstatd` map cells to states with one array lookup instead of a Python call
+  per cell (TX-FIX-20261122-018, reviewer item G6-07): 20,000 sequences of length 50 take about
+  0.035 s instead of 0.3 to 0.8 s here. Results are unchanged.
+- `dissassoc` checks the weights' length before dropping cases with a missing group, which
+  truncated extra weights or raised an IndexError (TX-INT-20261122-036), and on the replicate
+  paths refuses negative or non-finite weights by name instead of NumPy's repeat error
+  (TX-INT-20261122-037).
+- `seqtree_fit`, `seqtree_cv_fit` and `seqtree_predict` refuse an unknown `features` token by name
+  (TX-INT-20261122-052): "duration" matched no feature group and scikit-learn reported "0
+  feature(s)". `medoid_index` asks for a square distance matrix instead of raising an
+  AttributeError on a sequence object (TX-FIX-20261122-020, reviewer item medoid_index-type).
+- Recorded, with a test, `dissvar`'s deliberate refusals of weights of the wrong length and of a
+  non-square matrix, which R accepts (TX-INT-20261122-041).
+- The docstring of `weighted_pairwise_sum` states its orientation correctly (TX-INT-20261122-038):
+  it sums the upper triangle, while R's `tmrWeightedInertiaDist` sums the lower one, equal to
+  `weighted_pairwise_sum(D.T)`. Results are unchanged.
+- The exploratory tree's transition feature names cannot collide (TX-INT-20261122-009): with states
+  A, B_C, A_B and C, the transitions A -> B_C and A_B -> C were both named "tr_A_B_C", so prediction
+  mixed their columns after an alphabet reordering. An underscore or backslash inside a state is
+  now escaped with a backslash (`tr_A_B\_C`); names of other states are unchanged.
+- The exploratory `disstree_fit` drops classical-MDS components whose eigenvalues are round-off
+  (below `n * eps` times the largest) (TX-INT-20261122-010): on Euclidean 2-D data the default
+  five components kept three noise axes, and `disstree_predict` on the training distances
+  disagreed with the fit for 6 of 24 cases.
+- `disstree` sums the population and node weights in long double, as R does
+  (TX-INT-20261122-031): weights whose double sum differs from R's gave another root size and a
+  split that R does not make.
+- `disstree_get_rules` prints a numeric threshold that reproduces the fitted partition
+  (TX-INT-20261122-008): R prints the break with 5 digits, so a split between 1/3 and 2/3 gave
+  `x <= 0.33333` and `disstree_assign` put every case in one leaf. R's text is kept wherever it
+  separates the two groups; leaf labels and `split.breaks` are unchanged. Recorded as a correction
+  of R.
+- `disstree` labels a date predictor with its dates (TX-INT-20261122-054): a datetime64 column was
+  labelled with epoch nanoseconds (`when %in% c('1.5781824e+18')`); its levels are now R's text
+  (`2020-01-05`, or `2020-01-05 10:30:00` with a clock time) in time order, as R labels a Date or
+  POSIXct predictor.
+- Recorded, with a test, that `seqdomassoc(struct_zero=False)` reports V and p(v) when a declared
+  state is unobserved, where R drops both because its Pearson statistic is NaN
+  (TX-INT-20261122-033).
+- `dissassoc` sums group weights, the weight total, weighted means and residual sums with R's
+  long-double `sum()` and `mean()` (TX-FIX-20261122-021, reviewer item G7-02): its group table
+  and statistics now equal R's bit for bit; they differed in the last bits, and Bartlett's
+  statistic by up to 1.6e-11 relative.
+- `dissrf(grp_meth="prop")` places its weighted group boundaries on R's long-double sums
+  (TX-INT-20261122-022): double cumulative sums could move a boundary by one case (groups [1-4],
+  [4-6], [6-9] where R gives [1-4], [4-7], [7-9]) and change a medoid.
+- Weighted `dissrf` and `seqrf` compute R2 with a weighted total, correcting R
+  (TX-INT-20261122-023): R divides the weighted within-group sum by an unweighted total, so a
+  weighted fit whose groups explain nothing could report R2 0.994. F and the p-value follow;
+  unweighted fits are unchanged.
+- Weighted `seqemlt` counts each case once in its transition rates, correcting R
+  (TX-INT-20261122-006): R's weights entered squared, so rates exceeded 1 and doubled with the
+  weights. Weighting a case by 3 now equals repeating it three times; unweighted results are
+  unchanged.
+- `seqdiff` merges numeric group values equal to 15 significant digits into one level, as R's
+  `factor()` does (TX-INT-20261122-067): 1 and 1.0000000000000002 gave two columns named "1".
+- `seqrep` reports the criterion's scores, which it ranks by, instead of a passed `score` the
+  density, freq, dist and random criteria do not use, and refuses a dissimilarity matrix whose
+  size differs from the number of sequences (TX-INT-20261122-068).
+- `seqMD` accepts the void marker's text as `ch_sep`, as R does (TX-INT-20261122-069): only a
+  channel's states and missing marker are checked.
+- `cluster_summary` lists one duration column per real state; the always-zero columns of the
+  missing and void markers are gone, and its docstring states that sequence weights are not used
+  (TX-FIX-20261122-024, reviewer item G9-10).
+- `events_to_state_sequences` reads the state valid at each `time_grid` time in any grid order
+  and refuses a missing grid time (TX-INT-20261122-020): a forward-only cursor gave Y at every
+  time of the grid [3, 2, 1, 0] for events X@1, Y@3, and a NaN time silently gave the fill.
+- `seqecmpgroup` returns an empty result with its usual columns when nothing is frequent, where it
+  raised KeyError 'p.value' (TX-INT-20261122-066).
+- `seqentrans` and `seqerules` take a subsequence's transitions from its event chain, correcting R
+  (TX-INT-20261122-021): both split the label on "-", so an event named "full-time" counted as two
+  transitions and made `seqerules` fail.
+- `seqefsub(str_subseq=...)` parses subsequences as R does (TX-FIX-20261122-026, reviewer item
+  G8-05): "(a,)" is accepted as (a), and " (a)" or "(a) " is refused, as in R (traminex did the
+  opposite). A single string is read as one subsequence; it was read as a sequence of characters
+  and refused with "'' not found" (TX-FIX-20261122-027).
+- The event helpers `frequent_events`, `frequent_event_pairs`, `frequent_event_pairs_timegap`,
+  `frequent_ngrams` and `events_transition_matrix` order tied or listed labels in R's collation, as
+  `seqecreate`'s event dictionary does (a, b, B), not by code point (B, a, b)
+  (TX-FIX-20261122-028, reviewer item G8-06). They now need ICU, as the other label-ordering
+  functions do.
+- `frequent_event_pairs_timegap` refuses a NaN or negative `max_gap`, which returned an empty list
+  as if no pair existed, and event sequence `weights` and `lengths` read an assigned matrix by its
+  values, as R's `seqeweight<-` does, so a 2 x 2 array gets the size refusal instead of a
+  TypeError (TX-FIX-20261122-029, reviewer item G8-07).
+- A `ListedColormap` with one colour per real state colours the states in order, as a colour list
+  does (TX-INT-20261122-029): it was sampled over the alphabet including the missing and void
+  markers, so two states could share a colour. Other colormaps keep their band sampling.
+- `seqrfplot`'s weighted box plots use Tukey's five numbers when all weights in a group are equal,
+  correcting R (TX-INT-20261122-030): with a common weight other than 1, R's `wtd.fivenum.tmr`
+  indexes past the data (NA hinges) and traminex clipped the indices to wrong hinges.
+- Four plot repairs (TX-INT-20261122-076): column labels given as a NumPy array or pandas Index
+  are drawn (they were drawn as numbers); a grouped modal-state, distribution, entropy or
+  mean-time plot lists "missing" in its legend only with `include_missing=True`, as R does; the
+  representative marked on weighted data is the weighted medoid; and `seqdiffplot` draws two
+  statistics (the second on a right-hand axis), "Variance" and "Residuals", as R's `plot.seqdiff`.
+- Three plot argument repairs: `seqplot` names R display arguments its renderer does not take
+  (`xtlab`, `xtstep`, `tick_last`, `ltext`, `use_layout`, `idxs`) instead of passing on the
+  renderer's raw TypeError (TX-FIX-20261122-031, reviewer item G10-08); `seqfrequency_plot` puts
+  the most frequent sequence on top without seaborn too (TX-FIX-20261122-032, G10-13); and cluster
+  chronograms refuse two-dimensional labels (TX-FIX-20261122-033, G10-14).
+- `seqmtplot`'s missing bar takes a user palette's missing entry, as every other renderer does
+  (TX-FIX-20261122-036, reviewer item G10-05). Recorded, with a test, that the mean-time,
+  modal-state, entropy and distribution plots label their y axis without R's "(weighted n=...)"
+  suffix (TX-FIX-20261122-035, reviewer item G10-15).
+- `plot_seqimplic` keeps the all-levels y limit when `only_levels` shows some levels and labels each
+  confidence line "Conf.  0.95", as R's `plot.seqimplic` does (TX-FIX-20261122-038, reviewer item
+  G10-10).
+- The plots draw their state legend beside the plotting area, or below the panels of a grouped
+  figure, instead of on top of the data (TX-FIX-20261122-039, reviewer item G10-12); R draws its
+  legend in a region of its own. `state_legend(ax)` keeps the caller's placement.
+- Extreme finite case weights (TX-REP-20261127-002, -013 to -021, -024 to -026;
+  TX-AUD-20261127-005). Where very large or very small finite weights (for example three weights of
+  1e308, or the smallest subnormal number) make R's double arithmetic overflow, underflow or round a
+  positive quantity to zero, traminex keeps the defined result: state distributions, frequencies and
+  transition rates (`seqstatd`, `seqtab`, `seqstatf`, `seqmodst`, `seqtrate`, `seqmeant`,
+  `seqlogp`), the discrepancy analyses (`dissvar`, `disscenter`, `dissassoc`, `dissmfacw`,
+  `dissmergegroups`, `dissCompare`, `seqCompare`, `seqBIC`, `seqLRT`), `disstree` and `seqtree`
+  splits, representatives and their quality (`dissrep`, `seqrep`, `dissrf`, `seqrf`), CHI2
+  distances, FEATURES costs, `seqMD` with `link="mean"`, `seqimplic`, `seqpolyads`, the dataset
+  averages of `seqST` and `seqtransn`, event mining (`seqefsub`, `seqentrans`, `seqecmpgroup`), the
+  `seqpcplot` filter, the `seqedplot` hazard, `seqsurv` (its Greenwood error is accumulated on the
+  standard-error scale), `group_p` labels, sampling in `seqplot`, the `seqrfplot` box hinges, the
+  `seqmtplot` intervals and `omloc`'s `trate_weights`. An absolute count beyond binary64 is reported
+  as `inf`; `seqtab` raises `OverflowError`, with rescaling advice, when a selected pattern's count
+  cannot be a finite weight. In these cases traminex differs from R, which returns NaN or zeros or
+  refuses (see `docs/API_PARITY_LEDGER.md`).
+- `seqlogp` keeps the finite logarithm of a fitted positive probability that falls below float64
+  precision, in the positional, global and transition models; a true zero still contributes zero.
+- `dissrf` and `seqrf` (TX-REP-20261127-001, SV-03, SV-06, VR-03): the F upper tail is computed
+  directly, where R subtracts the distribution function from one and can round a small p-value to
+  zero; F uses the residual cost even when R² rounds to one (a cross-pair distance of 1e20 and two
+  unit residuals give p = 5e-21, which R loses); with `squared=True`, R², F and p are returned at
+  distance scales whose squares leave binary64 (for example 2^-600 and 2^520); an F beyond binary64
+  is reported as `inf` with its representable tail. The `seqplot` RF caption and the `seqdiffplot`
+  residual plot keep the measured residual cost where R rounds it away.
+- `seqdomassoc` (SV-01, SV-02, SV-04, SV-05, VR-01, TX-REP-20261127-017): contingency sums and
+  residual numerators use the exactly represented case weights, so an exact null stays null with
+  very large weights; with `struct_zero=True` the fit uses the allowed cells only, correcting R's
+  `loglin` stopping rule and degrees of freedom (residual degrees of freedom from the rank on that
+  support, zero deviance for a saturated fit, NaN tails at zero degrees of freedom, and a warning
+  "algorithm did not converge" with NaN statistics for an unreliable fit), while `struct_zero=False`
+  keeps the dense convention; the cellwise Poisson deviance keeps small departures at large
+  frequencies (four cells of 1e16: G² 2.889999975435 and p 0.089130926876, where R gives p
+  0.006777940542) and near the structural null; pair labels that collide get numbered suffixes
+  instead of overwriting each other's cross-tables. These results differ from R's.
+- `seqMD` and `seqdistmc` (TX-AUD-20261127-003, -004, VR-02): distinct channel combinations whose
+  combined labels coincide are refused, with both combinations named (choose another `ch_sep`); R
+  merges them and reports a zero distance despite a positive channel cost. CAT costs keep literal
+  marker-shaped states apart from missing or void padding, with a numbered `<CAT:n>` suffix where
+  their display texts coincide.
+- `seqemlt` (TX-AUD-20261127-014) fits on the cases with positive weight, so a situation found only
+  in zero-weight cases no longer passes a non-finite covariance to the principal component analysis;
+  `sit_freq` keeps raw observation counts, `fitted_situations` labels the fitted rows, cases with an
+  unsupported situation get missing coordinates, and an empty fitted population is refused.
+- `seqformat` TSE conversions (TX-REP-20261127-009, -010): explicit or column-selected case IDs must
+  be non-missing and unique as typed values, R text and Python text, which R does not require on
+  this route; a one-column ID selector keeps the selected state labels as event IDs in encounter
+  order on every supported pandas version.
+- `seqstatl` on a single non-character column (for example dates) detects and splits compressed
+  sequences on its character form, as TraMineR does; `seqdecomp` accepts a single integer or NumPy
+  integer selector for a `seqconc` result with named columns, which raised `TypeError` in 0.2.3.
+- `pairwise_between_sets` fallback routes share a deduplicated triangle only when the substitution,
+  position-dependent substitution and proximity costs are exactly symmetric; 0.2.3 checked only
+  `subm`, within R's warning tolerance (the dense routes are covered above). Fallback deduplication
+  evaluates only the requested cross pairs of the unique rows, and HAM with an explicit cost matrix
+  takes the direct rectangular route. `weighted_pairwise_sum` and `weighted_inertia` with `indices`
+  inspect only the selected distances when choosing their precision.
+- Smaller repairs: `disstree_predict` refuses a `D_new` that is not two-dimensional with its
+  documented message; the cost and rate objects of `seqcost`, `seqtrate` and `seqivardur` follow
+  NumPy's `copy` argument in `np.array`; malformed editable-install metadata can no longer break
+  `import traminex` or claim the version of a checkout it does not describe.
+
 ## [0.2.3] - 2026-11-08
 
 A patch release of 0.2.2, by the maintainer's decision of 2026-11-08. The public API (226 names) is that of 0.2.2.

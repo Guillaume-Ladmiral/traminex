@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -23,8 +24,32 @@ from .disstree_explore import _import_pyplot
 from .sequences import STSList, _real_state_codes, _require_stslist
 from .stats import seqistatd
 
+_FEATURE_GROUPS = ("durations", "transitions", "summary")
+
+
+def _feature_groups(kind: object) -> set[str]:
+    """The feature groups ``kind`` names, separated by "+", commas or spaces.
+
+    An unknown token is refused by name; scikit-learn's "0 feature(s)" error came
+    instead (TX-INT-20261122-052).
+    """
+    message = "features must combine durations, transitions and summary with '+'"
+    if not isinstance(kind, str):
+        raise TypeError(message)
+    tokens = [token for token in re.split(r"[+,\s]+", kind) if token]
+    unknown = [token for token in tokens if token not in _FEATURE_GROUPS]
+    if unknown or not tokens:
+        raise ValueError(f"{message}; got {kind!r}")
+    return set(tokens)
+
+
+def _escaped(state: object) -> str:
+    """A state's text in a feature name: backslash and underscore escaped."""
+    return str(state).replace("\\", "\\\\").replace("_", "\\_")
+
 
 def _features_from_sequences(x: STSList, kind: str = "durations+transitions+summary"):
+    groups = _feature_groups(kind)
     # Feature dimensions, labels and entropy normalization must use the same
     # codebook as the statistics, which already fold declared external markers.
     # The features are over the alphabet's states: a missing or void cell has
@@ -40,11 +65,11 @@ def _features_from_sequences(x: STSList, kind: str = "durations+transitions+summ
     cells = position[np.asarray(x.data, dtype=np.int64)]
     feats: List[np.ndarray] = []
     names: List[str] = []
-    if "durations" in kind:
+    if "durations" in groups:
         D = seqistatd(x, include_missing=False).astype(float)[:, real]
         feats.append(D)
         names.extend([f"dur_{s}" for s in states])
-    if "transitions" in kind:
+    if "transitions" in groups:
         # Per-sequence transition counts between two states (flattened K×K)
         transition_rows: List[np.ndarray] = []
         for i in range(x.nseq):
@@ -56,8 +81,10 @@ def _features_from_sequences(x: STSList, kind: str = "durations+transitions+summ
             transition_rows.append(counts.ravel())
         transition_matrix = np.vstack(transition_rows)
         feats.append(transition_matrix)
-        names.extend([f"tr_{i}_{j}" for i in states for j in states])
-    if "summary" in kind:
+        # "_" inside a state is escaped, so A -> B_C and A_B -> C keep distinct names
+        # (both were "tr_A_B_C"); other names are unchanged (TX-INT-20261122-009).
+        names.extend([f"tr_{_escaped(i)}_{_escaped(j)}" for i in states for j in states])
+    if "summary" in groups:
         # Per-sequence summaries: normalized entropy and transition-count proxy
         ent_vec = []
         for i in range(x.nseq):
@@ -67,7 +94,7 @@ def _features_from_sequences(x: STSList, kind: str = "durations+transitions+summ
             if s > 0:
                 # A zero share contributes 0 (TX-AUD-20261010-095).
                 p = state_counts[state_counts > 0] / s
-                H = float(-np.sum(p * np.log(p)))
+                H = float(-np.sum(p * np.log(p))) + 0.0  # not -0.0 (TX-INT-20261122-051)
                 Hn = H / (np.log(K) if K > 1 else 1.0)
             else:
                 Hn = 0.0

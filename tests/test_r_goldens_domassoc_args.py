@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from r_goldens_utils import load_golden
+from r_goldens_utils import assert_structural_poisson_reference, load_golden
 
 import traminex as tx
 
@@ -45,7 +45,10 @@ CASES = {
 
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_given_arguments_replace_the_defaults_as_in_r(case: str) -> None:
-    ours = tx.seqdomassoc(DOMAINS, diss_dom=DISS, **CASES[case])
+    ours = tx.seqdomassoc(DOMAINS, diss_dom=DISS, cross_table=True, **CASES[case])
+    if case != "rep_default":
+        assert_structural_poisson_reference(ours, "args", case)
+        return
     rows = GOLDEN[GOLDEN["case"] == case]
     expected = rows.pivot(index="pair", columns="name", values="value").astype(float)
     for column in ["df", "LRT", "v"]:

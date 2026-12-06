@@ -5,6 +5,10 @@
 	install-profiles release-check sdist-manifest stub-check stubs test-pybind11 test-python \
 	typecheck workflow-check
 
+# The default is the shared datasci interpreter, which does not have traminex or
+# tokenize_rt installed, so the gates fail with it. Pass the private environment of
+# docs/DEV_BUILD.md instead, e.g. `make release-check PYTHON=$$HOME/.local/share/traminex-repair/venv/bin/python`
+# (TX-INT-20261122-045); CI passes PYTHON=python.
 PYTHON ?= $(HOME)/miniforge3/envs/datasci/bin/python
 
 # `install-profiles` passes these to a verifier that requires an existing file, so
@@ -49,11 +53,13 @@ format-check:
 	$(PYTHON) scripts/check_dev_environment.py
 	$(PYTHON) -m black --check traminex tests scripts benchmarks examples docs \
 		verify_audit_improvements.py
+	@if test -d ordinal_sequence_distances_2026-11-24/code ; then $(PYTHON) -m black --check ordinal_sequence_distances_2026-11-24/code ; fi
 
 # Same paths as format-check, so ruff sees every tracked Python file (S7-22).
 lint:
 	$(PYTHON) -m ruff check traminex tests scripts benchmarks examples docs \
 		verify_audit_improvements.py
+	@if test -d ordinal_sequence_distances_2026-11-24/code ; then $(PYTHON) -m ruff check ordinal_sequence_distances_2026-11-24/code ; fi
 
 typecheck:
 	$(PYTHON) -m mypy
@@ -78,10 +84,10 @@ sdist-manifest:
 	$(PYTHON) scripts/sync_sdist_manifest.py
 
 test-python:
-	TRAMINEX_BINDING=python $(PYTHON) -m pytest -q
+	TRAMINEX_BINDING=python $(PYTHON) -m pytest -q $(PYTEST_ARGS)
 
 test-pybind11:
-	TRAMINEX_PYTHON="$(PYTHON)" scripts/run_pybind11_tests.sh -q
+	TRAMINEX_PYTHON="$(PYTHON)" scripts/run_pybind11_tests.sh -q $(PYTEST_ARGS)
 
 install-profiles:
 	@test -n "$(SDIST)" -a -n "$(PURE_WHEEL)" -a -n "$(COMPILED_WHEEL)"

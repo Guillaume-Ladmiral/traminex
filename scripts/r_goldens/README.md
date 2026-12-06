@@ -2,7 +2,7 @@
 
 The files in this directory generate the static expected values under
 `tests/r_goldens/`. The supported oracle is Ubuntu 24.04 with R 4.6.2,
-TraMineR 2.2-14, and TraMineRextras 0.6.9. Archive hashes, extracted-tree
+TraMineR 2.2-14, TraMineRextras 0.6.9, and survival 3.8-12. Archive hashes, extracted-tree
 integrity, and the oracle refresh policy live in
 [`SOURCES/README.md`](../../SOURCES/README.md).
 
@@ -16,6 +16,9 @@ R=/usr/bin/Rscript
 RLIB=/tmp/traminex-r-lib
 
 mkdir -p "$RLIB"
+curl -fsSL https://cran.r-project.org/src/contrib/Archive/survival/survival_3.8-12.tar.gz -o "$RLIB/survival_3.8-12.tar.gz"
+(cd "$RLIB" && echo "ebb70d9a4e7e8ad7f886a563184d6f079e64c0591a0bce219ae90967f0bdf994  survival_3.8-12.tar.gz" | sha256sum -c -)
+R CMD INSTALL --library="$RLIB" "$RLIB/survival_3.8-12.tar.gz"
 R CMD INSTALL --library="$RLIB" SOURCES/TraMineR_2.2-14.tar.gz
 R_LIBS="$RLIB" R CMD INSTALL \
   --library="$RLIB" SOURCES/TraMineRextras_0.6.9.tar.gz
@@ -31,14 +34,10 @@ script, as code that stops on another version: `stopifnot()` of
 `TraMineRextras::name`) where practical. Private calls require an explicit
 evidence reason.
 
-This library pins **only** the two retained archives. Packages that ship with
-the R installation — `survival`, used by `TraMineRextras::seqsurv` — still
-resolve from the system library even under `R_LIBS`. Never write such a version
-into a fixture as data: assert a documented compatible range in the generator
-with `stopifnot`, and let the provenance checker record the resolved version in
-its evidence JSON. See
-[`SOURCES/README.md`](../../SOURCES/README.md) ("What the isolated library does
-*not* pin") for the rationale and the maintained floors.
+Exact regeneration resolves survival 3.8-12 from this private library.
+Runtime comparisons support survival 3.8-9 and later. With 3.8-13 the
+reviewed second event curve ends one period later at the same probability.
+Version and dependency evidence belong in the checker receipt.
 
 ## Targeted regeneration
 
@@ -99,7 +98,7 @@ writer writes `md_input_d1.csv` again, and the fixture count it checks after
 every script no longer matches.
 
 Then run the complete two-pass proof in a disposable repository copy. The
-checker verifies the exact oracle versions (R 4.6.2 and the two packages), invokes all declared script roles,
+checker verifies the exact oracle versions (R 4.6.2, the two vendored packages and survival 3.8-12), invokes all declared script roles,
 requires every fixture to have a direct canonical writer, compares the full
 fixture tree with its reviewed starting bytes after each pass, and requires
 the ownership map to be identical between passes:
@@ -127,9 +126,29 @@ of the packages the generators load or call with `::` (TraMineR,
 TraMineRextras, WeightedCluster, vegan, survival, colorspace, RColorBrewer;
 found by a static scan of the scripts), computed by R at run time. A package of
 that closure that R cannot find stops the proof. Only the two archives and the
-`survival` floor are asserted; the other versions are recorded, not pinned.
+exact `survival` version are asserted; the other versions are recorded, not pinned.
 An unexplained byte change or second-run
 ownership difference is a failed evidence design, not an acceptable refresh.
+
+## Numerical-library startup controls
+
+Record BLAS/thread settings **before** launching the interpreter as well as
+R's reported environment. On the maintained Ubuntu/OpenBLAS host, the library
+can initialize before R reads `.Renviron`: R may later report
+`OPENBLAS_NUM_THREADS=1` while a native `openblas_get_num_threads()` probe reports
+4 (or 48 when the startup variable was unset). The reported environment alone
+does not attest the running library's worker count.
+
+The 2026-11-17 audit isolated a last-bit GLM p-value difference in
+`make_goldens_discrete_rules_r3.R`: one startup worker changed one value by about
+7.4e-18; four startup workers or the host's unconfigured default reproduced the
+reviewed bytes. The generator and fixtures were kept unchanged. That audit's
+controlled two-pass command prefixes the checker with
+`OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4`, so its R children
+inherit the measured startup setting. This is a measured host configuration,
+not a portable claim that four workers always reproduce another BLAS build.
+The checker sets OPENBLAS_NUM_THREADS=4, MKL_NUM_THREADS=1 and OMP_NUM_THREADS=2 in its R children before startup and records these settings. Investigate byte differences and retain startup/native-state evidence before
+changing any expected value; matching R/package versions alone is insufficient.
 
 ## Evidence rules
 

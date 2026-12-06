@@ -265,3 +265,32 @@ def test_freezing_time_does_not_freeze_the_caller_s_array():
     tx.EventSequence(id=["a", "a"], time=supplied, label=["x", "y"])
     supplied[0] = 5.0  # must not raise
     assert supplied.tolist() == [5.0, 1.0]
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e305, 1e308])
+def test_weighted_transition_probabilities_survive_common_rescaling(scale):
+    events = EventSequence(
+        ["p", "p", "p", "q", "q", "r", "r"], [0, 1, 2, 0, 1, 0, 1], list("AAAABBC")
+    )
+    weights = dict.fromkeys(("p", "q", "r"), scale)
+    labels, matrix = events_transition_matrix(events, normalize=True, id_weights=weights)
+    assert labels == ["A", "B", "C"]
+    np.testing.assert_allclose(matrix, [[2 / 3, 1 / 3, 0], [0, 0, 1], [0, 0, 0]])
+    _, incoming, outgoing = events_transition_degrees(events, normalize=True, id_weights=weights)
+    np.testing.assert_equal(incoming, [0.5, 0.25, 0.25])
+    np.testing.assert_equal(outgoing, [0.75, 0.25, 0.0])
+    _, raw = events_transition_matrix(events, id_weights=weights)
+    np.testing.assert_equal(raw, [[2 * scale, scale, 0], [0, 0, scale], [0, 0, 0]])
+    _, raw_in, raw_out = events_transition_degrees(events, id_weights=weights)
+    np.testing.assert_equal(raw_in, [2 * scale, scale, scale])
+    np.testing.assert_equal(raw_out, [3 * scale, scale, 0])
+
+
+def test_tiny_nonzero_event_row_remains_certain_beside_huge_weights():
+    events = EventSequence(["p", "p", "p", "q", "q"], [0, 1, 2, 0, 1], list("AAABC"))
+    weights = {"p": 1e308, "q": np.nextafter(0.0, 1.0)}
+    _, matrix = events_transition_matrix(events, normalize=True, id_weights=weights)
+    np.testing.assert_equal(matrix, [[1, 0, 0], [0, 0, 1], [0, 0, 0]])
+    _, incoming, outgoing = events_transition_degrees(events, normalize=True, id_weights=weights)
+    np.testing.assert_equal(incoming, [1, 0, 0])
+    np.testing.assert_equal(outgoing, [1, 0, 0])

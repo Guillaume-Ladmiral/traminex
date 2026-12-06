@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from r_goldens_utils import load_golden
+from r_goldens_utils import assert_structural_poisson_reference, load_golden
 
 import traminex as tx
 
@@ -88,9 +88,12 @@ def test_windowed_tables_and_statistics_follow_the_definition(case: str) -> None
     result = _run(case)
     for pair in result.index:
         assert _table(result, pair) == _r(case, pair, "definition", "table")
-        expected = _r(case, pair, "definition", "stat")
-        ours = result.loc[pair, list(expected)].to_numpy(dtype=float)
-        np.testing.assert_allclose(ours, list(expected.values()), rtol=0, atol=1e-10)
+        if case == "md_wrange":
+            expected = _r(case, pair, "definition", "stat")
+            ours = result.loc[pair, list(expected)].to_numpy(dtype=float)
+            np.testing.assert_allclose(ours, list(expected.values()), rtol=0, atol=1e-10)
+    if case in {"missing", "tiny"}:
+        assert_structural_poisson_reference(result, "window", case)
 
 
 @pytest.mark.parametrize("case", sorted(CASES))

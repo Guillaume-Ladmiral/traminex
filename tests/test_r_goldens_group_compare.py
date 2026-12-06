@@ -675,3 +675,20 @@ def test_seqcompare_na_removal_and_input_validation():
         seqCompare(x, group=group[:-1], s=0)
     with pytest.raises(ValueError, match="set length"):
         seqCompare(x, group=group, set=sets[:-1], s=0)
+
+
+@pytest.mark.parametrize("weighted", [True, "by.group"])
+def test_finite_extreme_weights_preserve_group_comparison(weighted):
+    points = np.array([0, 1, 2, 3, 7, 10])
+    matrix = np.abs(points[:, None] - points)
+    groups = [0, 0, 0, 1, 1, 1]
+    # Equal scaled weights cancel from the LRT's ratio of residual sums.
+    result = dissCompare(matrix, groups, s=0, weighted=weighted, weights=np.full(6, 1e308))
+
+    def center(d):
+        return d.mean(axis=1) - d.mean() / 2
+
+    residual = sum(np.square(center(block)).sum() for block in (matrix[:3, :3], matrix[3:, 3:]))
+    lrt = 6 * np.log(np.square(center(matrix)).sum() / residual)
+    assert result.iloc[0]["LRT"] == pytest.approx(lrt, rel=0, abs=1e-13)
+    assert result.iloc[0]["Delta BIC"] == pytest.approx(lrt - np.log(6), rel=0, abs=1e-13)

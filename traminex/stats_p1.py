@@ -9,7 +9,7 @@ import pandas as pd
 
 from ._categorical_order import r_character_order, r_string_to_double
 from .seqformat import _collision_free_marker
-from .sequences import STSList, _require_stslist
+from .sequences import STSList, _require_stslist, _weight_sum_dtype
 from .stats_basic import seqistatd, seqstatd
 
 
@@ -156,13 +156,25 @@ def seqmodst(
             and not np.all(np.asarray(x.weights, dtype=float) == 1.0)
         ),
     )
-    setattr(
-        result,
-        "nbseq_",
-        float(np.sum(x.weights)) if weighted and x.weights is not None else float(x.nseq),
-    )
+    setattr(result, "nbseq_", freq_data.nbseq)
 
     return result
+
+
+def _state_mean_components(x, weighted, include_missing, prop, serr):
+    durations = seqistatd(x, include_missing=include_missing, prop=prop)
+    attached = x.weights if weighted else None
+    weights = np.ones(x.nseq, dtype=float) if attached is None else attached
+    # Squared weights and duration products need extra range for variance.
+    dtype = np.longdouble if serr else _weight_sum_dtype(weights, x.data.size)
+    weights = weights.astype(dtype, copy=False)
+    means = (durations * weights[:, None]).sum(axis=0) / weights.sum()
+    return durations, weights, means
+
+
+def _mean_state_proportions(x: STSList, *, weighted: bool, include_missing: bool) -> np.ndarray:
+    """Keep fitted proportions in their accumulation dtype for downstream transformations."""
+    return _state_mean_components(x, weighted, include_missing, True, False)[2]
 
 
 @_require_stslist
@@ -224,66 +236,40 @@ def seqmeant(
     # seqistatd canonicalizes; index its columns with the same codebook.
     x = x._canonicalized()
 
-    # Get per-sequence state durations
-    istatd = np.asarray(seqistatd(x, include_missing=include_missing), dtype=float)  # (n, K)
     state_codes = x._codebook_codes(
-        include_external_nr=include_missing,
-        include_external_void=False,
+        include_external_nr=include_missing, include_external_void=False
     )
-
-    if prop:
-        # R divides each sequence's durations by its own total over statl (the
-        # real alphabet, + nr when with.missing; never void) BEFORE averaging,
-        # so ragged / missing rows weight by their valid length, not the
-        # rectangular L. (TraMineR seqmeant -> seqistatd(prop=TRUE).)
-        included_columns = [
-            column
-            for column, code in enumerate(state_codes)
-            if code != x.void_code and (include_missing or code != x.nr_code)
-        ]
-        denom = istatd[:, included_columns].sum(axis=1, keepdims=True)
-        # A sequence without any valid cell is 0/0 = NaN in R's
-        # seqistatd(prop=TRUE), which makes every mean NaN; the marker-padded
-        # columns keep their zeros.
-        with np.errstate(divide="ignore", invalid="ignore"):
-            istatd[:, included_columns] = istatd[:, included_columns] / denom
-
-    # Resolve weights
-    if weighted and x.weights is not None:
-        w = np.asarray(x.weights, dtype=float)
-    else:
-        w = np.ones(x.nseq, dtype=float)
-        weighted = False
-    if np.all(w == 1.0):
-        # R: all-one weights are recorded as unweighted (seqmeant.R:19-20; audit S3-16).
-        weighted = False
-
-    wtot = float(w.sum())
-
-    # Weighted mean durations
-    mtime = (istatd * w[:, np.newaxis]).sum(axis=0) / wtot
+    istatd, w, mtime = _state_mean_components(x, weighted, include_missing, prop, serr)
+    weighted = bool(weighted and np.any(w != 1))
+    wtot = w.sum()
+    dtype = w.dtype
 
     result = pd.DataFrame(
-        {"Mean": mtime},
+        {"Mean": mtime.astype(float, copy=False)},
         index=[x._state_for_code(code) for code in state_codes],
     )
 
     if serr:
         # Compute variance, stdev, SE
-        w2tot = float((w**2).sum())
+        w2tot = (w**2).sum()
         # Centered values
         vcent = istatd - mtime[np.newaxis, :]
         # Weighted variance (with finite population correction)
-        var = (w[:, np.newaxis] * (vcent**2)).sum(axis=0) * wtot / (wtot**2 - w2tot)
+        denominator = wtot**2 - w2tot
+        if np.count_nonzero(w) > 1 and denominator <= np.finfo(dtype).eps * wtot**2:
+            # Twice the sum of distinct pair products avoids subtracting two
+            # nearly identical squares for one dominant weight.
+            denominator = 2 * np.sum(w[1:] * np.cumsum(w[:-1]))
+        var = (w[:, np.newaxis] * (vcent**2)).sum(axis=0) * wtot / denominator
         sd = np.sqrt(var)
         se = np.sqrt(var / wtot)
 
-        result["Var"] = var
-        result["Stdev"] = sd
-        result["SE"] = se
+        result["Var"] = var.astype(float, copy=False)
+        result["Stdev"] = sd.astype(float, copy=False)
+        result["SE"] = se.astype(float, copy=False)
 
     # Attach metadata (following R convention)
-    result.attrs["nbseq"] = wtot
+    result.attrs["nbseq"] = float(wtot)
     result.attrs["weighted"] = weighted
 
     return result
@@ -343,6 +329,7 @@ def seqstatf(
     else:
         w = np.ones(x.nseq, dtype=float)
 
+    w = w.astype(_weight_sum_dtype(w, x.data.size), copy=False)
     freq_all = (istatd * w[:, np.newaxis]).sum(axis=0)  # length K (full alphabet)
 
     # statl: real alphabet, + nr when include_missing; never void.
@@ -368,8 +355,10 @@ def seqstatf(
     with np.errstate(divide="ignore", invalid="ignore"):
         percent = freq / total * 100.0
 
+    with np.errstate(over="ignore"):
+        freq = freq.astype(float, copy=False)
     return pd.DataFrame(
-        {"Freq": freq, "Percent": percent},
+        {"Freq": freq, "Percent": percent.astype(float, copy=False)},
         index=labels,
     )
 
@@ -439,7 +428,12 @@ def seqstatl(
         elif any(":" in value for value in texts):
             separator = ":"
     if separator is not None:
-        matrix = seqdecomp(matrix, sep=separator)
+        # R extracts a character column for the compressed-data check. Pass
+        # the same representation to splitting, including for dates.
+        compressed = [
+            None if _cell_is_na(value) else _r_state_text(value) for value in matrix[:, 0]
+        ]
+        matrix = seqdecomp(np.asarray(compressed, dtype=object)[:, None], sep=separator)
 
     distinct: list[object] = []
     for value in matrix.ravel(order="F"):
@@ -470,6 +464,14 @@ def seqstatl(
         return sorted(numeric)
 
     return r_character_order([_r_state_text(value) for value in distinct])
+
+
+def _states_without_void(x: STSList) -> list[tuple[str, ...]]:
+    """Each sequence's states in order, void cells removed and missing cells kept."""
+    return [
+        tuple(x._state_for_code(int(code)) for code in row if code != x.void_code)
+        for row in np.asarray(x.data)
+    ]
 
 
 def seqfind(ref: STSList, target: STSList) -> np.ndarray:
@@ -513,10 +515,10 @@ def seqfind(ref: STSList, target: STSList) -> np.ndarray:
     if not isinstance(target, STSList):
         raise TypeError("target must be an STSList state sequence object")
 
-    from .stats_p2 import seqconc
-
-    references = seqconc(ref)
-    targets = seqconc(target)
+    # States, not R's "-"-joined text: with the alphabet {a, b, a-b}, (a-b) and
+    # (a, b) both read "a-b" in R (TX-INT-20261122-035).
+    references = _states_without_void(ref)
+    targets = _states_without_void(target)
     matches = [
         target_index
         for reference in references

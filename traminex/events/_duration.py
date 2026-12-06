@@ -22,6 +22,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..sequences import _weight_sum_dtype
 from ..stats_p2 import _weighted_km
 from ._object import SeqElist, seqeage, seqelength, seqeweight
 
@@ -232,7 +233,7 @@ def _seqedplot_hazard(
         am[am == -1] = np.nan
         am[am < ages[0]] = np.nan
         am[am > ages[1]] = np.nan
-        ony = np.zeros(n_periods, dtype=float)
+        ony = np.zeros(n_periods, dtype=_weight_sum_dtype(weights, am.size))
         for i in range(am.shape[0]):
             wi = weights[i]
             for v in am[i]:
@@ -242,5 +243,6 @@ def _seqedplot_hazard(
                     if 0 <= b < n_periods:
                         ony[b] += wi
         ony /= n_seq
-        series.append((eseq.dictionary[code - 1], ony))
+        with np.errstate(over="ignore"):
+            series.append((eseq.dictionary[code - 1], ony.astype(float, copy=False)))
     return onx, series

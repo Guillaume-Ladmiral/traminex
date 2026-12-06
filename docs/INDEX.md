@@ -41,7 +41,7 @@ supervision repository's `docs/history/run-reports/`.
   ruff)
 - CHANGELOG.md (release history — single source of truth)
 - ROADMAP.md, CONTRIBUTING.md (contributor and roadmap notes)
-- pyproject.toml (package metadata, version 0.2.3; mypy/ruff/pytest config)
+- pyproject.toml (package metadata, version 0.3.0; mypy/ruff/pytest config)
 - CMakeLists.txt (compiler-free default plus opt-in pybind11; see docs/DEV_BUILD.md)
 - Makefile (Ubuntu-native lint, typing, workflow, docs, stubs, generated,
   backend, release, and isolated install-profile gates)
@@ -63,6 +63,30 @@ supervision plan (owner decisions D2 and D3). They remain in git history: the la
 holding them is d2ff400c. The knowledge they governed is in `docs/OWNER_DECISIONS.md` and
 `docs/FINDINGS_REGISTER.csv`, and the environment recipe of the repair runs is in
 `docs/DEV_BUILD.md`.
+
+The owner-requested 12 November 2026 audit-and-fix prompt and its verification record are
+in `docs/superpowers/prompts/`: `AUDIT_AND_FIX_WHOLE_CODEBASE_2026_11_12_PROMPT.md` and
+`AUDIT_AND_FIX_WHOLE_CODEBASE_2026_11_12_PROMPT_VERIFICATION.md`. They are development
+instructions for the pass after weightedcluster's current repair pass, excluded from the
+source distribution by the existing prompt-directory policy.
+
+The owner-requested 20 November 2026 audit-only prompt and its verification record are
+in the same folder: `AUDIT_WHOLE_CODEBASE_2026_11_20_PROMPT.md` and
+`AUDIT_WHOLE_CODEBASE_2026_11_20_PROMPT_VERIFICATION.md`. They are findings-only
+instructions for a whole-codebase audit of canonical master (0.2.3) with the verified,
+unadopted 17 November 2026 repair candidate in view, excluded from the source
+distribution by the same policy.
+
+Two 22 November 2026 instruction pairs are in the same folder. The audit-only prompt
+`AUDIT_WHOLE_CODEBASE_2026_11_22_PROMPT.md` and its verification record
+`AUDIT_WHOLE_CODEBASE_2026_11_22_PROMPT_VERIFICATION.md` are findings-only instructions
+for a whole-codebase audit of master `3e412eb1`. The owner-requested repair prompt
+`FIX_INTEGRATED_AUDIT_2026_11_22_PROMPT.md` and its verification record
+`FIX_INTEGRATED_AUDIT_2026_11_22_PROMPT_VERIFICATION.md` instruct the repair of the
+integrated audit's verified findings; that repair ran on branch
+`repair/integrated-audit-20261122T152121Z`, and master was fast-forwarded to its final
+commit `5ecc8d89` on 23 November 2026. Both pairs are excluded from the source
+distribution by the same policy.
 
 ## Package: traminex/
 
@@ -88,6 +112,7 @@ holding them is d2ff400c. The knowledge they governed is in `docs/OWNER_DECISION
   - _spells.py (spell helpers the spell-based methods share: spell_encode,
     spell_length_per_position, spell_length_power)
   - _omstran.py (OMstran transition-augmented OM)
+  - _rectangular.py (direct dense OM/LCS/explicit-DHD cross distances)
   - python_kernels.py (Python kernels incl. NMS/NMSMST/SVRspell)
   - _batched.py (the row engine's dynamic programs for many pairs at once:
     OM with per-state indels, LCS, OMslen, OMspell, OMloc, TWED, and the hard-
@@ -110,6 +135,7 @@ holding them is d2ff400c. The knowledge they governed is in `docs/OWNER_DECISION
   seqemlt.py (seqemlt), discrete_rules.py (createdatadiscrete,
   seqerulesdisc)
 - config.py, config_dataclasses.py (TRATEConfig, DHDConfig, DURConfig, OMConfig, LCSLCPConfig)
+- _readonly.py (validated list snapshots used by case and event metadata)
 - _rformat.py (private: R's fixed-or-scientific text rendering of numbers
   and R's round(),
   used where labels must read as TraMineR's do)
@@ -179,9 +205,12 @@ such a wrapper.
 - README.md (documentation hub / start here)
 - _quarto.yml (the Quarto site configuration)
 - .gitignore (ignores the rendered site)
-- superpowers/ (only specs/2026-07-12-traminex-full-parity-closeout-design.md remains: 11 rows
-  of docs/API_PARITY_DECISIONS.csv cite it as evidence; the other plans, prompts and notes of
-  earlier work were removed on 2026-10-26 and remain in git history)
+- superpowers/ (specs/2026-07-12-traminex-full-parity-closeout-design.md remains: 11 rows
+  of docs/API_PARITY_DECISIONS.csv cite it as evidence; prompts/ holds the owner-requested
+  12 November 2026 audit-and-fix and 20 November 2026 audit-only instruction pairs, and the
+  22 November 2026 audit-only and repair pairs, each with its verification record. The
+  other plans, prompts
+  and notes of earlier work were removed on 2026-10-26 and remain in git history)
 - INDEX.md / INDEX.qmd (this file)
 - DOCS_POLICY.md (documentation governance)
 - USAGE_new_apis.md / .qmd (usage examples)
@@ -260,6 +289,8 @@ $PY scripts/check_generated_artifacts.py
 
 ## Scripts: scripts/
 
+- check_audit_replay.py (compares historical or candidate numerical results with the sealed November audit and independent calculations)
+- replay_audit_candidate.py (regenerates the repaired November numerical cases and R controls)
 - audit_traminex.py (Linux audit generator; writes reports/audit/*)
 - generate_parity_table.py, generate_api_mappings.py,
   annotate_traminer_list.py, calibrate_parity.py (parity tooling)
@@ -294,7 +325,10 @@ $PY scripts/check_generated_artifacts.py
   material), examples/ (scripts and
   notebooks), benchmarks/ (the maintained reproducible benchmark CLI and its
   agreement-before-timing contract)
-- DOCUMENTATION/ (reference PDFs for TraMineR/TraMineRextras — keep)
+- DOCUMENTATION/ (reference PDFs for TraMineR/TraMineRextras — keep). `TraMineR.pdf` is the
+  CRAN manual of TraMineR 2.2-13 (dated 2025-12-14), not of the vendored 2.2-14 (2026-09-15),
+  whose Rd sources in `SOURCES/TraMineR/man/` are authoritative; `TraMineRextras.pdf` is the
+  0.6.9 manual, as vendored (TX-INT-20261122-044).
 - SOURCES/TraMineR (2.2-14), SOURCES/TraMineRextras (0.6.9) — exact CRAN source
   oracles for parity work; see SOURCES/README.md for hashes and refresh steps
 - .external/Sequenzo — retained read-only historical/audit evidence used for
@@ -313,6 +347,7 @@ $PY scripts/check_generated_artifacts.py
 
 ## History
 
+- ordinal_sequence_distances_2026-11-24/ (worked R and Python examples with eight reproducible ordinal-distance CSVs and a payload checksum list)
 - archive/README.md (provenance notes)
 - archive/status_reports/ (dated audit reports and milestone summaries;
   snapshots, not source of truth)

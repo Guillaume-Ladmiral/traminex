@@ -93,8 +93,8 @@ def test_seqrf_medoid_sequences_are_mutation_isolated() -> None:
     representatives.labels[0] = "changed"
     representatives.cpal[0] = "changed"
     representatives.xtlab[0] = "changed"
-    representatives.weights[0] = 99
-    representatives.ids[0] = "changed"
+    representatives.weights = np.concatenate(([99.0], representatives.weights[1:]))
+    representatives.ids = ["changed", *representatives.ids[1:]]
     representatives.issues["flag"].append(99)
 
     np.testing.assert_array_equal(source.data[medoids], legacy_seqtoplot)
