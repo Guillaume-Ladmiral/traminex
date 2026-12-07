@@ -155,7 +155,8 @@ the fixes of 2026-11-07, then the patch release 0.2.2, the same code without thi
 the published files, and the patch release 0.2.3, with part 4 of the consumed-component gaps
 tested, three defects fixed and a source package whose tests find every file they read; on 2026-12-07 the
 minor release 0.3.0, with the same 226-name public API and the repairs made since 0.2.3, some of which refuse
-inputs that 0.2.3 accepted or correct its results. The 1.0 release (R6) stays postponed until it is
+inputs that 0.2.3 accepted or correct its results; then the patch release 0.3.1, with the same API and results,
+portable compiled wheels for CPython 3.11 to 3.15 and Numba kernels cached between sessions. The 1.0 release (R6) stays postponed until it is
 explicitly resumed.
 
 ## 2. Who depends on whom (the layering)

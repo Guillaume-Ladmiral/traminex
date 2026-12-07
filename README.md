@@ -2,7 +2,7 @@
 
 Python package for sequence analysis, inspired by TraMineR and TraMineRextras.
 
-Current package version: `0.3.0`.
+Current package version: `0.3.1`.
 
 > **Project family.** traminex is the **foundation** of a four-project family.
 > `pyweightedcluster` owns sequence clustering, `py_seqplot` owns the dedicated
@@ -16,29 +16,69 @@ Current package version: `0.3.0`.
 
 traminex is not on PyPI. Each release is published on the project's GitHub
 [releases page](https://github.com/Guillaume-Ladmiral/traminex/releases), with
-its packages and a `SHA256SUMS` file. traminex is tested with Python 3.11 and 3.12;
-its metadata accepts Python 3.11 or later (`requires-python = ">=3.11"`), so a newer
-Python installs it but is untested. Install
-the pure-Python wheel of the current release; pip takes NumPy, pandas and SciPy
-from PyPI:
+its packages and a `SHA256SUMS` file; pip takes NumPy, pandas and SciPy from
+PyPI. traminex is tested with Python 3.11, 3.12, 3.13 and 3.14; its metadata
+accepts Python 3.11 or later (`requires-python = ">=3.11"`), so a newer Python
+installs it but is untested. Choose the first of these three installations that
+fits your system.
+
+**1. Linux x86-64: the compiled wheel, the fastest.** It adds the pybind11/OpenMP
+distance backend, which traminex then uses by default. There is one wheel for each
+CPython version from 3.11 to 3.15, for Linux systems with glibc 2.24 or newer.
+For Python 3.12:
 
 ```bash
-python -m pip install https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.3.0/traminex-0.3.0-py3-none-any.whl
+python -m pip install https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.3.1/traminex-0.3.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
 ```
 
-To add an optional profile (`plot`, `perf`, `extras` or `tree`, described in the
-next section), put its name before the address:
+For another version, replace both `cp312` with `cp311`, `cp313`, `cp314` or
+`cp315`; `python --version` shows yours.
+
+**2. Elsewhere: the pure-Python wheel with Numba.** On another platform or
+processor, install the pure wheel with its `perf` profile, which adds Numba:
 
 ```bash
-python -m pip install "traminex[plot] @ https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.3.0/traminex-0.3.0-py3-none-any.whl"
+python -m pip install "traminex[perf] @ https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.3.1/traminex-0.3.1-py3-none-any.whl"
 ```
 
-On Linux x86-64 with CPython 3.12 you can install the compiled wheel instead,
-`traminex-0.3.0-cp312-cp312-linux_x86_64.whl` from the same release; it adds the
-optional pybind11/OpenMP distance backend (see "Packaging and optional compiled
-kernels" below). Both wheels need the ICU library, and tree plots need GraphViz;
-pip cannot install either, and the next section says how to get them. To check
-the files you downloaded, save `SHA256SUMS` from the release beside them and run
+Numba compiles each distance kernel the first time a session uses it and keeps
+the result on disk: in the package's `__pycache__` folder, in the user's cache
+folder when the package folder is read-only, or in the folder `NUMBA_CACHE_DIR`
+names. Later sessions read it instead of compiling again; where no folder is
+writable, each session compiles, as in 0.3.0.
+
+**3. The plain pure-Python wheel, the slowest.** It needs neither a compiler nor
+Numba:
+
+```bash
+python -m pip install https://github.com/Guillaume-Ladmiral/traminex/releases/download/v0.3.1/traminex-0.3.1-py3-none-any.whl
+```
+
+How much the choice matters: `seqdist(seq, method="OM", subm="TRATE")` and
+`seqdist(seq, method="LCS")` on the 712 sequences of length 70 of TraMineR's
+`mvad` data, measured on 2026-12-07 with the code of 0.3.1 on one x86-64 machine
+(two 12-core Xeon Silver 4214R, 48 threads, Ubuntu 24.04) that was running other
+work at the same time (median of 3 to 7 calls; on a shared machine the times vary
+by tens of percent):
+
+| Installation | OM/TRATE | LCS |
+| --- | ---: | ---: |
+| 1. compiled wheel, its default threads (48) | 0.26 s | 0.14 s |
+| 1. compiled wheel, one thread | 2.0 s | 0.96 s |
+| 2. pure wheel with Numba, a call after the first | 5.0 s | 1.4 s |
+| 2. pure wheel with Numba, first call of a new session | 5.5 to 5.9 s | |
+| 3. plain pure wheel | 147 s | 49 s |
+
+The first call of a new session took 6.4 to 6.6 s with 0.3.0, which compiled
+in every session; with 0.3.1 the first session after installing still compiles
+(6.7 s) and later sessions read the cache.
+
+To add an optional profile (`plot`, `perf`, `extras` or `tree`, described in
+the next section), put its name before the address of either wheel, for
+example `python -m pip install "traminex[plot] @ <address>"`. Every wheel needs
+the ICU library, and tree plots need GraphViz; pip cannot install either, and
+the next section says how to get them. To check the files you downloaded, save
+`SHA256SUMS` from the release beside them and run
 `sha256sum -c --ignore-missing SHA256SUMS`.
 
 ## Install (development)
@@ -178,9 +218,10 @@ so they match R to the last bit only where NumPy's `long double` is that type
 collation of the ICU library that is loaded, as R's follows its own; ICU
 versions change over time, so for an order that matches R's whatever the
 versions, pass `alphabet=` explicitly (`docs/DEV_BUILD.md`).
-The only supported compiled distance backend is the opt-in pybind11/OpenMP profile. See
-`docs/DEV_BUILD.md` for the verified Ubuntu build, benchmark, and six isolated
-install-profile instructions. Automatic dispatch may fall back to Python;
+The only supported compiled distance backend is the opt-in pybind11/OpenMP profile; the
+released compiled wheels are built for it in a manylinux container (`docs/DEV_BUILD.md`,
+"Portable compiled wheels"). See `docs/DEV_BUILD.md` for the verified Ubuntu build,
+benchmark, and six isolated install-profile instructions. Automatic dispatch may fall back to Python;
 explicit `TRAMINEX_BINDING=pybind11` fails clearly when that backend is absent.
 
 ## License

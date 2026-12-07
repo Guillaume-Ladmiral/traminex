@@ -311,6 +311,34 @@ Default artifact construction must remain compiler-free. A deliberately
 invalid `CC`/`CXX` is therefore a valid audit probe for the default wheel, but
 not for the explicit compiled profile.
 
+## Portable compiled wheels
+
+A compiled wheel built as above on Ubuntu 24.04 is tagged `linux_x86_64` and
+needs that system's glibc and its `libgomp.so.1`. On an older system its
+compiled module does not load: automatic dispatch falls back to the Python
+kernels without a message and `TRAMINEX_BINDING=pybind11` fails (the 0.3.0
+wheel, measured 2026-12-07 on Debian 11, Debian 12 and AlmaLinux 8). The
+released compiled wheels are therefore built with `cibuildwheel` in a
+`manylinux_2_28` container, configured by `[tool.cibuildwheel]` in
+`pyproject.toml`: one wheel per CPython version listed there, each repaired by
+`auditwheel`, which bundles `libgomp` under `traminex.libs/` and gives the wheel
+its manylinux tag. Build from a clean clone (the container
+receives a copy of the whole folder), with rootless podman:
+
+```bash
+python -m pip install cibuildwheel==4.3.5
+CIBW_CONTAINER_ENGINE="podman; disable_host_mount: true" \
+CIBW_MANYLINUX_X86_64_IMAGE="quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3" \
+  cibuildwheel --platform linux --output-dir wheelhouse
+auditwheel show wheelhouse/traminex-*.whl
+```
+
+The image is named by digest (manylinux_2_28 2026.10.26-1) so that a rebuild
+uses the same toolchain. Each wheel's test step installs it in a fresh
+environment inside the container and requires the pybind11 backend with OpenMP.
+The wheels still need the ICU library at run time, as every traminex install
+does (see "Native requirements pip cannot install").
+
 ## Isolated install profiles
 
 The maintained verifier reuses exactly one default sdist, one default pure
@@ -321,9 +349,9 @@ checkout.
 
 ```bash
 make install-profiles \
-  SDIST=/absolute/path/to/traminex-0.3.0.tar.gz \
-  PURE_WHEEL=/absolute/path/to/traminex-0.3.0-py3-none-any.whl \
-  COMPILED_WHEEL=/absolute/path/to/traminex-0.3.0-cp312-cp312-linux_x86_64.whl \
+  SDIST=/absolute/path/to/traminex-0.3.1.tar.gz \
+  PURE_WHEEL=/absolute/path/to/traminex-0.3.1-py3-none-any.whl \
+  COMPILED_WHEEL=/absolute/path/to/traminex-0.3.1-cp312-cp312-linux_x86_64.whl \
   PYTHON311=/absolute/path/to/python3.11 \
   UV=/absolute/path/to/uv \
   DOT=/absolute/path/to/dot \
@@ -379,6 +407,18 @@ TRAMINEX_BINDING=pybind11 $PY -m pytest -q \
 ```
 
 ## Python fallback and benchmarks
+
+When Numba is installed, the 19 kernels of `traminex/distances/python_kernels.py`
+are compiled with `cache=True` (`_cached_njit`): Numba writes their machine code
+to `traminex/distances/__pycache__/` (`*.nbi`, `*.nbc`), or to the user's cache
+folder when that folder is not writable, or to `NUMBA_CACHE_DIR` when it is set,
+and later sessions read it. `PYTHONPYCACHEPREFIX` does not move it, so a checkout
+gains these files on its first Numba run; git ignores them and they can be
+deleted at any time. Numba recompiles when the file, Numba or Python changes. It
+does not notice a change in another file, so a kernel that calls a kernel of
+another file stays uncached: the three kernels of `_rectangular.py` keep plain
+`njit`. Where no folder is writable, the decorator falls back to plain `njit`
+and each session compiles (`tests/test_numba_cache.py`).
 
 Force the portable backend with `TRAMINEX_BINDING=python`:
 

@@ -4,12 +4,21 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "traminex"
-version = "0.3.0"
+version = "0.3.1"
 description = "R-faithful social-science sequence analysis porting TraMineR and TraMineRextras"
 readme = "README.md"
 authors = [{name = "PROJECT_PY_TRAMINEX"}]
 license = {text = "GPL-3.0-or-later"}
 requires-python = ">=3.11"
+# The Python versions whose full test suites have passed (3.13 and 3.14 since 2026-12-07; README.md, "Install a
+# release"). Compiled wheels are also built for 3.15, which no suite has run on yet.
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
 dependencies = [
   "numpy>=1.26",
   "pandas>=2.1",
@@ -1934,6 +1943,7 @@ sdist.include = [
   "tests/test_norm_bounds_omloc_omspell_twed.py",
   "tests/test_nr_spelled_cells_downstream.py",
   "tests/test_numba_backend_agreement.py",
+  "tests/test_numba_cache.py",
   "tests/test_numeric_state_arguments.py",
   "tests/test_numpy_scalar_subm.py",
   "tests/test_om_extensions.py",
@@ -2443,6 +2453,25 @@ sdist.include = [
 [[tool.scikit-build.overrides]]
 if.scikit-build-version = ">=0.12"
 sdist.inclusion-mode = "manual"
+
+# The portable compiled wheels: `cibuildwheel --platform linux` builds the opt-in pybind11/OpenMP profile in a
+# manylinux_2_28 container for each CPython below and repairs each wheel with auditwheel, which bundles libgomp
+# (docs/DEV_BUILD.md, "Portable compiled wheels"). The build-system table above carries no pybind11, so the build
+# runs without isolation after installing pinned build requirements. The default py3-none-any wheel and the local
+# builds of docs/DEV_BUILD.md are unchanged.
+[tool.cibuildwheel]
+build = [
+  "cp311-manylinux_x86_64",
+  "cp312-manylinux_x86_64",
+  "cp313-manylinux_x86_64",
+  "cp314-manylinux_x86_64",
+  "cp315-manylinux_x86_64",
+]
+manylinux-x86_64-image = "manylinux_2_28"
+build-frontend = {name = "build", args = ["--no-isolation"]}
+before-build = "python -m pip install scikit-build-core==1.1.0 pybind11==3.1.0 ninja==1.13.2"
+config-settings = {"cmake.define.TRAMINEX_BUILD_PYBIND11" = "ON", "wheel.platlib" = "true", "wheel.py-api" = ""}
+test-command = "TRAMINEX_BINDING=pybind11 python -c \"from traminex import distances, _pb_kernels; assert distances._impl_name() == 'pybind11'; assert _pb_kernels.accel_openmp_enabled() is True; print('backend:', distances._impl_name(), '| OpenMP:', _pb_kernels.accel_openmp_enabled())\""
 
 [tool.black]
 line-length = 100

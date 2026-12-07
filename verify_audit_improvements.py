@@ -2,7 +2,7 @@
 """
 Verification script for key audit improvements.
 
-This script is intentionally aligned with the current public APIs in version 0.3.0.
+This script is intentionally aligned with the current public APIs in version 0.3.1.
 """
 
 from __future__ import annotations

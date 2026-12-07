@@ -1591,7 +1591,35 @@ def omspell_distance(
 # ``TRAMINEX_NUMBA=off``. ``@njit`` compiles lazily, so defining them is cheap.
 if _NUMBA_IMPORTED:
 
-    @njit
+    def _cached_njit(**options: Any) -> Callable[[Callable[..., Any]], Any]:
+        """``numba.njit(cache=True, **options)``: compiled kernels are kept between sessions.
+
+        Numba writes the compiled code beside this file (in ``__pycache__``) or, when the
+        package folder is read-only, in the user's cache folder; ``NUMBA_CACHE_DIR``
+        overrides both. It recompiles when this file, Numba or the Python version changes.
+        Where no folder is writable Numba refuses ``cache=True`` with a ``RuntimeError``
+        when the function is decorated; the kernel is then compiled in each process, as
+        without caching, rather than making ``import traminex`` fail. Caching changes when
+        compilation happens, not what a kernel computes.
+
+        Only the kernels below use it: each calls nothing but kernels of this file, so one
+        change to this file invalidates all of them together. Numba's cache does not notice
+        changes to functions defined in another file (its caching notes, "Caching
+        Limitations"), so the kernels of ``_rectangular.py``, which call kernels defined
+        here, keep a plain ``njit``.
+        """
+
+        def decorate(func: Callable[..., Any]) -> Any:
+            try:
+                return njit(cache=True, **options)(func)
+            except RuntimeError as error:
+                if "no locator available" not in str(error):
+                    raise
+                return njit(**options)(func)
+
+        return decorate
+
+    @_cached_njit()
     def _c_weighted_pair_sum_nb(
         D: np.ndarray, members: np.ndarray, w: np.ndarray
     ) -> tuple[float, float]:
@@ -1609,7 +1637,7 @@ if _NUMBA_IMPORTED:
             totweights += wi
         return result, totweights
 
-    @njit
+    @_cached_njit()
     def _nmsmst_counts_nb(
         a: np.ndarray, b: np.ndarray, dur_a: np.ndarray, dur_b: np.ndarray, ksize: int
     ) -> np.ndarray:
@@ -1669,7 +1697,7 @@ if _NUMBA_IMPORTED:
             ncols -= 1
         return kvect
 
-    @njit
+    @_cached_njit()
     def _svrspell_counts_nb(
         a: np.ndarray,
         b: np.ndarray,
@@ -1762,7 +1790,7 @@ if _NUMBA_IMPORTED:
             ncols -= 1
         return kvect
 
-    @njit
+    @_cached_njit()
     def _rlcp_len_nb(a: np.ndarray, b: np.ndarray) -> int:
         L1 = a.shape[0]
         L2 = b.shape[0]
@@ -1775,7 +1803,7 @@ if _NUMBA_IMPORTED:
                 break
         return k
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_rlcp_nb(seqmat: np.ndarray) -> np.ndarray:
         n = seqmat.shape[0]
         L = seqmat.shape[1]
@@ -1786,7 +1814,7 @@ if _NUMBA_IMPORTED:
                 D[i, j] = D[j, i] = float(2 * L - 2 * k)
         return D
 
-    @njit
+    @_cached_njit()
     def _dhd_distance_nb(a: np.ndarray, b: np.ndarray, freq: np.ndarray, variant: int) -> float:
         L = a.shape[0]
         acc = 0.0
@@ -1800,7 +1828,7 @@ if _NUMBA_IMPORTED:
                 acc += 2.0 - (p[a[t]] + p[b[t]])
         return acc / L if L > 0 else 0.0
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_dhd_nb(seqmat: np.ndarray, freq: np.ndarray, variant: int) -> np.ndarray:
         n = seqmat.shape[0]
         D = np.zeros((n, n), dtype=np.float64)
@@ -1810,7 +1838,7 @@ if _NUMBA_IMPORTED:
                 D[i, j] = D[j, i] = v
         return D
 
-    @njit
+    @_cached_njit()
     def _om_distance_scalar_nb(a: np.ndarray, b: np.ndarray, indel: float, subm: float) -> float:
         """OM distance with scalar substitution cost - Numba accelerated."""
         L1 = len(a)
@@ -1828,7 +1856,7 @@ if _NUMBA_IMPORTED:
                 )
         return dp[L1, L2]
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_om_scalar_nb(seqmat: np.ndarray, indel: float, subm: float) -> np.ndarray:
         """Pairwise OM with scalar costs - Numba accelerated."""
         n = seqmat.shape[0]
@@ -1839,7 +1867,7 @@ if _NUMBA_IMPORTED:
                 D[i, j] = D[j, i] = d
         return D
 
-    @njit
+    @_cached_njit()
     def _om_distance_matrix_nb(
         a: np.ndarray, b: np.ndarray, indel: float, subm: np.ndarray
     ) -> float:
@@ -1859,7 +1887,7 @@ if _NUMBA_IMPORTED:
                 )
         return dp[L1, L2]
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_om_matrix_nb(seqmat: np.ndarray, indel: float, subm: np.ndarray) -> np.ndarray:
         """Pairwise OM with matrix costs - Numba accelerated."""
         n = seqmat.shape[0]
@@ -1870,7 +1898,7 @@ if _NUMBA_IMPORTED:
                 D[i, j] = D[j, i] = d
         return D
 
-    @njit
+    @_cached_njit()
     def _lcs_distance_nb(a: np.ndarray, b: np.ndarray) -> float:
         """LCS distance - Numba accelerated."""
         L1 = len(a)
@@ -1885,7 +1913,7 @@ if _NUMBA_IMPORTED:
         lcs = dp[L1, L2]
         return float(L1 + L2 - 2 * lcs)
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_lcs_nb(seqmat: np.ndarray) -> np.ndarray:
         """Pairwise LCS distance - Numba accelerated."""
         n = seqmat.shape[0]
@@ -1896,7 +1924,7 @@ if _NUMBA_IMPORTED:
                 D[i, j] = D[j, i] = d
         return D
 
-    @njit
+    @_cached_njit()
     def _lcp_distance_nb(a: np.ndarray, b: np.ndarray) -> float:
         """LCP distance - Numba accelerated."""
         L1 = min(len(a), len(b))
@@ -1905,7 +1933,7 @@ if _NUMBA_IMPORTED:
             k += 1
         return float(len(a) + len(b) - 2 * k)
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_lcp_nb(seqmat: np.ndarray) -> np.ndarray:
         """Pairwise LCP distance - Numba accelerated."""
         n = seqmat.shape[0]
@@ -1916,7 +1944,7 @@ if _NUMBA_IMPORTED:
                 D[i, j] = D[j, i] = d
         return D
 
-    @njit
+    @_cached_njit()
     def _chi2_distance_nb(a: np.ndarray, b: np.ndarray, K: int) -> float:
         """Chi-square distance on duration distributions - Numba accelerated."""
         ua = np.zeros(K, dtype=np.float64)
@@ -1937,7 +1965,7 @@ if _NUMBA_IMPORTED:
             chi2 += (ua[k] - ub[k]) ** 2 / denom
         return chi2
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_chi2_nb(seqmat: np.ndarray, K: int) -> np.ndarray:
         """Pairwise chi-square distance - Numba accelerated."""
         n = seqmat.shape[0]
@@ -1948,7 +1976,7 @@ if _NUMBA_IMPORTED:
                 D[i, j] = D[j, i] = d
         return D
 
-    @njit
+    @_cached_njit()
     def _jsd_transition_distance_nb(a: np.ndarray, b: np.ndarray, K: int, eps: float) -> float:
         """JSD transition distance - Numba accelerated."""
         if len(a) < 2 or len(b) < 2:
@@ -1977,7 +2005,7 @@ if _NUMBA_IMPORTED:
                 kl_b += pb[k] * (np.log(pb[k] + eps) - np.log(m[k] + eps))
         return 0.5 * kl_a + 0.5 * kl_b
 
-    @njit(parallel=True)
+    @_cached_njit(parallel=True)
     def _pairwise_jsd_transition_nb(seqmat: np.ndarray, K: int, eps: float) -> np.ndarray:
         """Pairwise JSD transition distance - Numba accelerated."""
         n = seqmat.shape[0]

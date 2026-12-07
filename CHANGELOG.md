@@ -6,6 +6,49 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
+A patch release (brief of 2026-12-07, approved by the maintainer). The public API (226 names) and the results
+are those of 0.3.0; what changes is how traminex is built and installed and how fast the Numba backend's first
+call is in a new session.
+
+### Added
+
+- Portable compiled wheels. The opt-in pybind11/OpenMP profile is built with `cibuildwheel` in a
+  `manylinux_2_28` container as one wheel per CPython version, 3.11 to 3.15 (`[tool.cibuildwheel]` in
+  `pyproject.toml`; `docs/DEV_BUILD.md`, "Portable compiled wheels"). `auditwheel` bundles `libgomp`, and the
+  wheels carry the `manylinux_2_24` and `manylinux_2_28` tags. The 0.3.0 compiled wheel (`linux_x86_64`, built on
+  Ubuntu 24.04) could not load its compiled module on Debian 11, Debian 12 or AlmaLinux 8, where `libgomp.so.1` is
+  absent, and automatic dispatch then fell back to the Python kernels without a message.
+
+### Changed
+
+- Numba's compiled kernels are cached between sessions: the 19 Numba functions of
+  `traminex/distances/python_kernels.py` are compiled with `cache=True`, so a new Python session reads the
+  machine code an earlier one wrote instead of compiling it again. The cache goes to the package's
+  `__pycache__` folder, to the user's cache folder when the package folder is read-only, or to
+  `NUMBA_CACHE_DIR`; where none is writable the kernels compile in each session, as before. Results are
+  unchanged to the bit. The three kernels of `_rectangular.py` stay uncached, because they call kernels of
+  another file and Numba's cache does not notice a change there (`tests/test_numba_cache.py`).
+  Measured on `mvad` (`seqdist` OM/TRATE), the first call of a new session took 5.5 to 5.9 s once the
+  cache was written, against 6.4 to 6.6 s with 0.3.0; a later call takes about 5 s either way.
+- The README's "Install a release" leads with the fastest installation: the compiled wheel on Linux x86-64,
+  then the pure wheel with Numba (`traminex[perf]`), then the plain pure wheel, with the measured times of
+  each.
+- Python 3.13 and 3.14 are tested, as are 3.11 and 3.12: traminex's three gates (`make release-check`,
+  `make test-python`, `make test-pybind11`) pass on each of the four with the same counts, and the package
+  metadata lists Python 3.11 to 3.14 in its classifiers. On 3.14 one test needed a change (see Fixed).
+
+### Fixed
+
+- A test of the documentation gate failed on Python 3.14. `test_a_fence_annotation_with_an_undefined_name_fails`
+  expected `x: undefined_name = 1` to raise `NameError` when a documented fence runs, but from Python 3.14 a
+  module's annotations are evaluated only when they are read (PEP 649), in the gate as in a reader's script.
+  On 3.14 and later the test now checks that the fence's module has an `__annotate__` function and that calling
+  it raises the `NameError`, which still shows that the fence is compiled without the test module's
+  `from __future__ import annotations`; on earlier versions it checks the error as before. No package file
+  changed.
+
 ## [0.3.0] - 2026-12-07
 
 A minor release, by the maintainer's decision of 2026-12-07. The public API (226 names) is that of 0.2.3, but

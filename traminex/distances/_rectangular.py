@@ -16,6 +16,9 @@ from ._validation import BASE_ALLOWED_PAIRWISE_KWARGS, validate_pairwise_kwargs
 if kernels._NUMBA_IMPORTED:
     from .python_kernels import njit, prange
 
+    # Not cached (python_kernels._cached_njit): these kernels call kernels defined in
+    # python_kernels.py, and Numba's cache does not notice a change to another file.
+
     @njit(parallel=True)
     def _om_scalar_between(a, b, indel, subm):
         out = np.empty((a.shape[0], b.shape[0]), dtype=np.float64)

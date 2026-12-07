@@ -25,6 +25,7 @@ function-template example and a sketch over undefined ``corpus``/``a``/``b``).
 from __future__ import annotations
 
 import re
+import sys
 import warnings
 from pathlib import Path
 
@@ -93,8 +94,24 @@ def test_a_fence_annotation_with_an_undefined_name_fails() -> None:
     ``compile`` inherits the calling module's future flags unless told not to, so the
     gate evaluated no annotation: ``x: undefined_name = 1`` passed here and raises
     NameError in a reader's script (TX-AUD-20261010-063).
+
+    From Python 3.14 a module's annotations are evaluated only when they are read
+    (PEP 649), so the same line no longer raises when the fence runs, in this gate or
+    in a reader's script; the module gets an ``__annotate__`` function instead, and
+    calling it raises the NameError. Compiled with the inherited future flag, the
+    module would instead hold the annotation as a string in ``__annotations__`` and
+    have no ``__annotate__``. Measured on 2026-12-07 with CPython 3.12.3, 3.13.18,
+    3.14.10 and 3.15.2 (supervision repository, inventory/generated/
+    portable-wheels-2026-12-07/stepB-newer-python/py314-annotation/probe.out).
     """
     compiled = _compile_fence("x: undefined_name_in_annotation = 1\n", "fence.md:1")
+    namespace: dict[str, object] = {"__name__": "__doc_example__"}
 
-    with pytest.raises(NameError, match="undefined_name_in_annotation"):
-        exec(compiled, {"__name__": "__doc_example__"})
+    if sys.version_info >= (3, 14):
+        exec(compiled, namespace)
+        assert "__annotate__" in namespace, sorted(namespace)
+        with pytest.raises(NameError, match="undefined_name_in_annotation"):
+            namespace["__annotate__"](1)
+    else:
+        with pytest.raises(NameError, match="undefined_name_in_annotation"):
+            exec(compiled, namespace)
